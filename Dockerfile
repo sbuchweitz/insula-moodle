@@ -155,14 +155,14 @@ RUN set -eux; \
 #   PHP_OPCACHE_VALIDATE_TIMESTAMPS=1 plugins are installed into the live tree
 #                                     through Moodle's UI (base: 0 = never re-read)
 #   PHP_OPCACHE_REVALIDATE_FREQ=60    Moodle's documented production value
-#   PHP_FPM_PM_MAX_CHILDREN=10        one site per pod; see README for sizing
+#   PHP_FPM_PM_MAX_CHILDREN=5         fits the entry's 512Mi; see README for sizing
 ENV APACHE_DOCUMENT_ROOT=/var/www/moodle/code/public \
     PHP_MAX_INPUT_VARS=5000 \
     PHP_OPCACHE_MEMORY_CONSUMPTION=128 \
     PHP_OPCACHE_MAX_ACCELERATED_FILES=65407 \
     PHP_OPCACHE_VALIDATE_TIMESTAMPS=1 \
     PHP_OPCACHE_REVALIDATE_FREQ=60 \
-    PHP_FPM_PM_MAX_CHILDREN=10 \
+    PHP_FPM_PM_MAX_CHILDREN=5 \
     DB_TYPE=mariadb \
     DB_PREFIX=mdl_ \
     DB_COLLATION=utf8mb4_unicode_ci \

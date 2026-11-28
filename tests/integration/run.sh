@@ -7,7 +7,9 @@
 # Usage: tests/integration/run.sh [TRACK…]   (default: all tracks)
 #   IMG_OLD / IMG_NEW  the two images of consecutive point releases
 #                      (default insula-moodle:5.3.0-local / :5.3.1-local)
-# Tracks: install upgrade sticky undo interrupt inputs pgsql migrate office
+# Tracks: install upgrade sticky undo interrupt inputs pgsql migrate noprefix office
+#   MOODLE_MEMORY      run every Moodle container under this memory limit
+#                      (e.g. 512m) and report what each step used
 # shellcheck disable=SC2034 # fp0, rc and friends are read inside the check strings eval runs
 set -uo pipefail
 
@@ -34,6 +36,7 @@ track_install() {
   db_up db1 mariadb
   moodle_start m1 "$IMG_OLD" v1 db1
   wait_start m1 300; rc=$?; check "fresh install starts" '[ $rc -eq 0 ]'
+  mem_note m1 "fresh install"
   check "lifecycle installed a new site" 'logs m1 | grep -q "installed Moodle 5.3"'
   check "login page answers 200" '[ "$(mcurl m1 -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ]'
   check "admin can log in with MOODLE_ADMIN_PASSWORD" 'login m1 admin "$ADMIN_PASS"'
@@ -153,6 +156,7 @@ track_upgrade() {
   check "during the upgrade visitors get the maintenance page (503, Retry-After)" '[ $rc -eq 0 ] && grep -qi "^Retry-After: 30" "$LOGS/maint-upgrade.txt"'
   check "it names the current step and no version" 'grep -qE "Backing up the database|Preparing the new version|Updating the database" "$LOGS/maint-upgrade.txt" && ! grep -qE "5\.3|Moodle [0-9]" "$LOGS/maint-upgrade.txt"'
   wait_start m2 600; rc=$?; check "upgrade 5.3.0 -> 5.3.1 succeeds" '[ $rc -eq 0 ] && logs m2 | grep -q "upgraded to Moodle 5.3.1"'
+  mem_note m2 "point upgrade 5.3.0 -> 5.3.1"
   check "after the upgrade Apache has the port: Moodle answers, not the page" '[ "$(mcurl m2 -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ]'
   check "database is on 5.3.1" 'db_release db2 | grep -q "^5.3.1 "'
   check "code on the volume is the new image's" '[ "$(code_id v2)" = "$NEW_ID" ]'
@@ -279,7 +283,7 @@ track_interrupt() {
   check "killed while install_database.php was creating tables" '[ "$(msql dbi "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"moodle\"")" -gt 0 ]'
   moodle_start mi "$IMG_NEW" vmi dbi
   wait_start mi 120; rc=$?; check "next start refuses the partial site" '[ $rc -eq 1 ] && logs mi | grep -q "fresh install was interrupted"'
-  check "and writes INSTALL FAILED with the way out" 'vol_sh vmi "grep -q \"drop every\" /var/www/moodle/backups/UPGRADE-FAILED.txt"'
+  check "and writes INSTALL FAILED with the way out" 'vol_sh vmi "grep -q \"drop all the\" /var/www/moodle/backups/UPGRADE-FAILED.txt && grep -q \"tables starting with .mdl_. from moodle\" /var/www/moodle/backups/UPGRADE-FAILED.txt"'
   maria dbi -e "DROP DATABASE moodle; CREATE DATABASE moodle CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL ON moodle.* TO 'moodle'@'%';"
   vol_sh vmi 'rm -f /var/www/moodle/backups/UPGRADE-FAILED.txt'
   moodle_start mi "$IMG_NEW" vmi dbi
@@ -441,10 +445,12 @@ PHP
 
   # Wrong prefix first: the data directory is a site's, the DB looks empty.
   moodle_start mig "$IMG_NEW" vmig mdb -e DB_NAME=moodle53
-  wait_start mig 120; rc=$?; check "adoption with the wrong DB_PREFIX refuses (and installs nothing)" '[ $rc -eq 1 ] && logs mig | grep -q "never installed over existing data"'
+  wait_start mig 120; rc=$?; check "adoption with the wrong DB_PREFIX refuses, names the prefix to set" '[ $rc -eq 1 ] && logs mig | grep -q "uses the table prefix .m_., but DB_PREFIX is .mdl_.. Set DB_PREFIX=m_"'
+  check "... and installs nothing" '[ "$(msql mdb "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"moodle53\" AND table_name LIKE \"mdl%\"")" = 0 ]'
 
   moodle_start mig "$IMG_NEW" vmig mdb -e DB_NAME=moodle53 -e DB_PREFIX=m_
   wait_start mig 900; rc=$?; check "5.0 site adopted and upgraded to 5.3.1" '[ $rc -eq 0 ] && logs mig | grep -q "upgraded to Moodle 5.3.1"'
+  mem_note mig "move 5.0.2 -> 5.3.1"
   check "database on 5.3.1" '[ "$(msql mdb "SELECT value FROM m_config WHERE name=\"release\"" moodle53 | cut -d" " -f1)" = 5.3.1 ]'
   check "add-on plugin relocated to public/local/" 'vol_sh vmig "[ -f /var/www/moodle/code/public/local/insulaprobe/version.php ] && [ ! -e /var/www/moodle/code/local/insulaprobe ]"'
   check "add-on plugin data intact" '[ "$(msql mdb "SELECT note FROM m_local_insulaprobe" moodle53)" = "migrated row" ]'
@@ -483,6 +489,98 @@ PHP
   check "database untouched" '[ "$(fingerprint mdb10 m_)" = "$fp10" ]'
   check "the site's own 5.0 tree and config.php are back" 'vol_sh vmig10 "[ -f /var/www/moodle/code/version.php ] && grep -q old.example.test /var/www/moodle/code/config.php && [ ! -e /var/www/moodle/code/public ]"'
   check "no config-local.php left behind" 'vol_sh vmig10 "[ ! -e /var/www/moodle/config-local.php ]"'
+}
+
+# ----------------------------------------------------------------------------
+# A site whose tables have no prefix ($CFG->prefix = ''), moved the way it
+# would be on Insula: the old site and the new deployment are folders of the
+# tenant's one volume, so moodledata/filedir is hard-linked rather than copied
+# (no extra space). The old site must stay exactly as it was: it is the
+# fallback.
+track_noprefix() {
+  section "migration: a site with no table prefix, its file store hard-linked"
+  local ver=5.0.2 t=/t
+  db_up npdb mariadb
+  maria npdb -e "CREATE DATABASE old CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL ON old.* TO 'moodle'@'%';"
+  # As root, a throwaway container that sees the whole tenant volume.
+  tenant_sh() { docker run --rm -i -u 0 --entrypoint bash -v "$P-tenant:$t" "$IMG_NEW" -c "$*"; }
+  tenant_sh "mkdir -p $t/old/html $t/old/data $t/new && chown -R 33:33 $t"
+  local old_mounts
+  mapfile -t old_mounts < <(vol_mount tenant:old/html /var/www/html; vol_mount tenant:old/data /var/www/moodledata)
+  docker run -d --name "$P-npold" --network "$NET" --add-host "old.example.test:127.0.0.1" \
+    -e PHP_MAX_INPUT_VARS=5000 "${old_mounts[@]}" "$OFFICE_IMAGE" >/dev/null
+  docker exec "$P-npold" sh -c "curl -fsSL https://download.moodle.org/download.php/direct/stable500/moodle-$ver.tgz | tar -xz --strip-components=1 -C /var/www/html" \
+    || { bad "could not download Moodle $ver"; return; }
+  docker exec "$P-npold" php /var/www/html/admin/cli/install.php --non-interactive --agree-license \
+    --wwwroot=http://old.example.test:8080 --dataroot=/var/www/moodledata --dbtype=mariadb --dbhost="$P-npdb" \
+    --dbname=old --dbuser=moodle --dbpass='db"pa$s\word' --prefix= --fullname="Old site" --shortname=old \
+    --adminpass='0ld!admin' --adminemail=admin@example.test > "$LOGS/npold-install.log" 2>&1
+  check "Moodle $ver installed with no table prefix" '[ "$(msql npdb "SELECT value FROM config WHERE name=\"release\"" old | cut -d" " -f1)" = "$ver" ]'
+  docker exec "$P-npold" php /var/www/html/admin/tool/generator/cli/maketestcourse.php --shortname=np --size=XS --bypasscheck > "$LOGS/npold-course.log" 2>&1
+  local tables_old hashes_old
+  tables_old="$(msql npdb "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='old'")"
+  hashes_old="$(msql npdb "SELECT COUNT(DISTINCT contenthash) FROM files WHERE filename <> '.'" old)"
+  check "old site has a course with files" '[ "$hashes_old" -gt 0 ]'
+
+  # The runbook: freeze, copy the database, copy the code and the small parts
+  # of moodledata, hard-link the file store.
+  docker exec "$P-npold" php /var/www/html/admin/cli/maintenance.php --enable >/dev/null
+  docker exec "$P-npdb" sh -c "mariadb-dump -uroot -prootpw --single-transaction old | mariadb -uroot -prootpw moodle"
+  tenant_sh "set -e; cp -a $t/old/html $t/new/code; mkdir $t/new/moodledata
+    for e in $t/old/data/* $t/old/data/.[!.]*; do
+      [ -e \"\$e\" ] || continue
+      case \"\$(basename \"\$e\")\" in filedir) cp -al \"\$e\" $t/new/moodledata/ ;; *) cp -a \"\$e\" $t/new/moodledata/ ;; esac
+    done
+    chown 33:33 $t/new/moodledata"
+  check "file store hard-linked: every stored file has a second link" 'tenant_sh "[ -z \"\$(find $t/new/moodledata/filedir -type f -links 1 -print -quit)\" ] && [ -n \"\$(find $t/new/moodledata/filedir -type f -print -quit)\" ]"'
+  note "file store: $(tenant_sh "du -sk $t/old/data/filedir | cut -f1") KiB; the hard-linked copy adds $(tenant_sh "du -sk $t/old/data/filedir $t/new/moodledata/filedir | tail -1 | cut -f1") KiB (its directories only)"
+
+  # The default prefix first: the start says exactly what to set.
+  local fp0
+  fp0="$(fingerprint npdb "")"
+  moodle_start np "$IMG_NEW" tenant:new npdb
+  wait_start np 120; rc=$?; check "default DB_PREFIX on a site without a prefix: refuses, says to set -" '[ $rc -eq 1 ] && logs np | grep -q "has no table prefix" && logs np | grep -q "Set DB_PREFIX to -"'
+  check "nothing changed, nothing installed" '[ "$(fingerprint npdb "")" = "$fp0" ] && [ "$(msql npdb "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"moodle\" AND table_name LIKE \"mdl%\"")" = 0 ]'
+
+  moodle_start np "$IMG_NEW" tenant:new npdb -e DB_PREFIX=-
+  wait_start np 900; rc=$?; check "DB_PREFIX=-: adopted and upgraded to 5.3.1" '[ $rc -eq 0 ] && logs np | grep -q "upgraded to Moodle 5.3.1" && logs np | grep -q "no table prefix"'
+  mem_note np "move 5.0.2 -> 5.3.1, no prefix, hard links"
+  check "database on 5.3.1, still without a prefix" '[ "$(msql npdb "SELECT value FROM config WHERE name=\"release\"" | cut -d" " -f1)" = 5.3.1 ]'
+  check "the pre-upgrade dump holds every table of the site" 'tenant_sh "zcat $t/new/backups/db-before-*.sql.gz | grep -c \"^CREATE TABLE\"" | grep -qx "$tables_old"'
+  check "the old admin password works on the moved site" 'login np admin "0ld!admin"'
+  check "status checks OK on the moved site" 'checks_ok np'
+  check "a restart changes nothing" 'moodle_start np "$IMG_NEW" tenant:new npdb -e DB_PREFIX=- && wait_start np 300 && logs np | grep -q "nothing to do"'
+
+  # The new site works its file store: a new file, a deleted one, the trash
+  # emptied. None of it may reach the old site's files.
+  local gone added
+  gone="$(mphp np <<'PHP'
+$fs = get_file_storage();
+$f = $DB->get_record_sql("SELECT * FROM {files} WHERE filename <> '.' AND component <> 'user' ORDER BY filesize DESC", [], IGNORE_MULTIPLE);
+$n = $DB->count_records('files', ['contenthash' => $f->contenthash]);
+$DB->delete_records('files', ['contenthash' => $f->contenthash]);
+$fs->get_file_system()->remove_file($f->contenthash);
+echo $f->contenthash, " ", $n, "\n";
+PHP
+)"
+  gone="${gone%% *}"
+  added="$(mphp np <<'PHP'
+$ctx = context_user::instance(2);
+$f = get_file_storage()->create_file_from_string(['contextid' => $ctx->id, 'component' => 'user', 'filearea' => 'private', 'itemid' => 0, 'filepath' => '/', 'filename' => 'new-on-5.3.txt'], 'written by the moved site ' . random_string(20));
+echo $f->get_contenthash();
+PHP
+)"
+  vol_sh tenant:new 'rm -rf /var/www/moodle/moodledata/trashdir'
+  check "the new site removed a stored file and added one" '[ -n "$gone" ] && [ -n "$added" ] && vol_sh tenant:new "[ ! -e /var/www/moodle/moodledata/filedir/${gone:0:2}/${gone:2:2}/$gone ] && [ -f /var/www/moodle/moodledata/filedir/${added:0:2}/${added:2:2}/$added ]"'
+  check "the old site still has the removed file, and not the new one" 'tenant_sh "[ -f $t/old/data/filedir/${gone:0:2}/${gone:2:2}/$gone ] && [ ! -e $t/old/data/filedir/${added:0:2}/${added:2:2}/$added ]"'
+  check "every file the old site references is there, its content unchanged" 'msql npdb "SELECT DISTINCT contenthash FROM files WHERE filename <> \".\"" old | tenant_sh "missing=0; while read -r h; do f=$t/old/data/filedir/\${h:0:2}/\${h:2:2}/\$h; [ \"\$(sha1sum < \$f 2>/dev/null | cut -c1-40)\" = \"\$h\" ] || missing=\$((missing + 1)); done; [ \$missing -eq 0 ]"'
+  check "the old site is untouched (still $ver, still in maintenance)" '[ "$(msql npdb "SELECT value FROM config WHERE name=\"release\"" old | cut -d" " -f1)" = "$ver" ] && docker exec "$P-npold" test -f /var/www/moodledata/climaintenance.html'
+
+  docker stop "$P-np" >/dev/null
+  maria npdb -e "CREATE DATABASE empty; GRANT ALL ON empty.* TO 'moodle'@'%';"
+  moodle_start np "$IMG_NEW" tenant:new npdb -e DB_PREFIX=- -e DB_NAME=empty
+  wait_start np 120; rc=$?; check "the moved site pointed at an empty database: refuses, installs nothing" '[ $rc -eq 1 ] && logs np | grep -q "never installed over existing data" && [ "$(msql npdb "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"empty\"")" = 0 ]'
+  docker rm -f "$P-np" >/dev/null
 }
 
 # ----------------------------------------------------------------------------
@@ -526,14 +624,16 @@ PHP
   up="$(docker inspect -f '{{.State.StartedAt}}' "$P-o1")"
   while [ $(( $(date +%s) - $(date -d "$up" +%s) )) -lt 300 ]; do sleep 10; done
   check "five minutes in, Moodle's status checks (incl. cron running) are all OK" 'checks_ok o1'
+  mem_note o1 "document conversion, then 5 minutes of cron"
 }
 
 TRACKS=("$@")
-[ "${#TRACKS[@]}" -gt 0 ] || TRACKS=(install upgrade sticky undo interrupt inputs pgsql migrate office)
+[ "${#TRACKS[@]}" -gt 0 ] || TRACKS=(install upgrade sticky undo interrupt inputs pgsql migrate noprefix office)
 for t in "${TRACKS[@]}"; do
   "track_$t"
 done
 
+[ -s "$LOGS/memory.txt" ] && { printf '\nmemory under a %s limit:\n' "$MOODLE_MEMORY"; sed 's/^/  /' "$LOGS/memory.txt"; }
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 if [ "$fail" -gt 0 ]; then
   printf '  - %s\n' "${failures[@]}"

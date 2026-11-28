@@ -110,7 +110,7 @@ untouched field gets the default shown.
 | `DB_TYPE` | `mariadb` | `mariadb`, `mysqli` (MySQL) or `pgsql` |
 | `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | required | The tenant's database deployment |
 | `DB_PORT` | 3306 / 5432 | |
-| `DB_PREFIX` | `mdl_` | A moved site keeps the prefix from its `config.php` |
+| `DB_PREFIX` | `mdl_` | A moved site keeps the prefix from its `config.php`; `-` (a single dash) for a site whose tables have no prefix, which then needs a database of its own |
 | `DB_COLLATION` | `utf8mb4_unicode_ci` | MariaDB/MySQL; Insula creates databases with it |
 | `MOODLE_BBB_SERVER_URL`, `MOODLE_BBB_SHARED_SECRET` | empty | Optional, both or neither: pins BigBlueButton so it cannot be edited (editing it in Moodle resets every recording) |
 | `MOODLE_CRON` | `true` | Moodle cron inside the container, every minute |
@@ -121,8 +121,15 @@ untouched field gets the default shown.
 | `PHP_MAX_EXECUTION_TIME` | `99` | |
 | `PHP_MAX_INPUT_VARS` | `5000` | Moodle's minimum |
 | `PHP_DATE_TIMEZONE` | `UTC` | |
-| `PHP_FPM_PM_MAX_CHILDREN` | `10` | Concurrent requests; each may use up to `PHP_MEMORY_LIMIT` |
+| `PHP_FPM_PM_MAX_CHILDREN` | `5` | Concurrent requests; each may use up to `PHP_MEMORY_LIMIT` |
 | `PHP_FPM_PM_CONTROL`, `PHP_FPM_PM_MAX_REQUESTS`, `PHP_OPCACHE_MEMORY_CONSUMPTION` | `ondemand`, `500`, `128` | Advanced |
+
+**Memory.** The catalog entry asks for 512 Mi, which is what the sites this image was
+built for run on with 5 PHP workers. A busier site needs more workers, and more memory
+along with them; one with 20 workers runs on 1 Gi. Installing, upgrading and moving a
+site need less than serving it. In the integration tests under a 512 Mi limit, the
+most any step used beyond page cache was 215 Mi (document conversion with cron
+running), and nothing was killed for memory.
 
 **Set by the platform and locked in Moodle's admin UI:**
 
@@ -141,23 +148,74 @@ any of it.
 
 ## Moving an existing site onto this image
 
-The database server must meet the target release's minimum: for Moodle 5.3, MariaDB
-11.4, MySQL 8.4 or PostgreSQL 17. A site on an older server is refused before
-anything changes. Upgrade the database server first.
+The old site stays exactly as it is until you switch its domain over, so it is your
+fallback at every step: turn its maintenance mode off and it is back.
+
+**Before you start:**
+
+- **Database server.** It must meet the target release's minimum: for Moodle 5.3,
+  MariaDB 11.4, MySQL 8.4 or PostgreSQL 17. A site on an older server is refused
+  before anything changes. Upgrade the database server first.
+- **Add-on plugins.** Look up each add-on in the
+  [plugins directory](https://moodle.org/plugins) for a version that supports the
+  target release. Moodle still upgrades an add-on whose `version.php` names only
+  older releases, but its code may not work on the new one.
+  - Newer version available: you put it in during step 4.
+  - None available, and the plugin is not used: uninstall it from the old site first
+    (Site administration → Plugins → Plugins overview).
+  - None available, and the plugin is used: wait, or test the moved site without it.
+- **Room on the volume.** The copy needs about the size of the database, plus
+  `moodledata/` without its file store, plus 1.5 GB for the code. The file store
+  (`moodledata/filedir`, usually most of the data) costs nothing when it is
+  hard-linked (step 4). The database copy lives with the database server, often on
+  the same volume.
+- **Memory.** Give the new deployment the memory the old one has. If the tenant's
+  quota cannot hold both, stop the old deployment while the new one starts. It is
+  frozen anyway, and starting it again is the fallback.
+
+**Steps:**
 
 1. **Freeze the old site.** Turn on maintenance mode
    (`php admin/cli/maintenance.php --enable`) so nothing changes while you copy.
 2. **Copy the database** into a new, empty database (`mysqldump old | mysql new`).
    Keep the old one untouched as your fallback.
-3. **Create the Moodle deployment** in Insula:
+3. **Create the Moodle deployment** in Insula, on a folder of the tenant's volume:
    - `DB_*` pointing at the new database;
-   - `DB_PREFIX` = the old `config.php`'s `$CFG->prefix`;
-   - `MOODLE_WWWROOT` = the site's URL.
+   - `DB_PREFIX` = the old `config.php`'s `$CFG->prefix`, or `-` if that is `''`;
+   - `MOODLE_WWWROOT` = the site's URL;
+   - the old deployment's `PHP_*` settings that differ from the defaults (upload and
+     post size, memory limit, execution time, `PHP_MAX_INPUT_VARS`, timezone, PHP
+     workers): only `config.php` moves with the site, not these;
+   - its memory: see above.
 
    Stop it right after it is created.
-4. **Copy the files** into the deployment's folder: the old Moodle code tree into
-   `code/` (with its `config.php` and add-on plugins), the old data directory into
-   `moodledata/`.
+4. **Copy the files** into the deployment's folder: the old code tree into `code/`
+   (with its `config.php` and add-on plugins), the old data directory into
+   `moodledata/`. Hard-link the file store instead of copying it: Moodle never
+   changes a stored file, it only adds and removes whole files, so the two sites can
+   share them. Run this as root in a shell that sees the tenant's whole volume, for
+   example a temporary pod that mounts it (both folders must be on the same volume).
+   Give that pod at least 512 Mi: walking a large file store costs kernel memory, and
+   the pod is charged for it.
+
+   ```sh
+   OLD_CODE=runtime/apache-php-office/moodle/moodle   # the old site's code tree
+   OLD_DATA=runtime/apache-php-office/moodle/data     # the old site's data directory
+   NEW=sites/moodle                                   # the new deployment's folder
+   cp -a "$OLD_CODE" "$NEW/code"
+   mkdir "$NEW/moodledata"
+   for e in "$OLD_DATA"/* "$OLD_DATA"/.[!.]*; do
+     [ -e "$e" ] || continue
+     case "${e##*/}" in
+       filedir) cp -al "$e" "$NEW/moodledata/" ;;   # hard links: no extra space
+       *)       cp -a  "$e" "$NEW/moodledata/" ;;
+     esac
+   done
+   chown -R 33:33 "$NEW/code"; chown 33:33 "$NEW/moodledata"
+   ```
+
+   Replace each add-on that has a newer version with that version's folder, at the
+   same place in `code/` (for example `code/local/bulkenrol`).
 5. **Start the deployment.** The start-up recognises the moved site and then:
    - turns its `config.php` into `config-local.php`: platform-owned settings are
      dropped, everything else is kept, and paths into the old data directory are
@@ -167,8 +225,13 @@ anything changes. Upgrade the database server first.
      stays frozen);
    - upgrades the site to this release (Moodle 4.4 or later upgrades to 5.3
      directly).
+
+   If `DB_PREFIX` does not match the old `config.php`, the start refuses without
+   changing anything and names the value to set.
 6. **Check the site, then switch the domain's route** to the new deployment. Remove
-   the old deployment once you are satisfied.
+   the old deployment once you are satisfied. Removing it frees only what the new
+   site no longer uses: files the two share stay, because the new site still links
+   to them.
 
 ## Development
 
@@ -180,6 +243,7 @@ scripts/build-context.sh 5.3.1 /tmp/ctx > /tmp/args          # prints MOODLE_VER
 docker build $(sed 's/^/--build-arg /' /tmp/args) -t insula-moodle:5.3.1 /tmp/ctx
 scripts/check-office-tools.sh <image>
 IMG_OLD=<5.3.0 image> IMG_NEW=<5.3.1 image> tests/integration/run.sh [track…]
+MOODLE_MEMORY=512m … tests/integration/run.sh       # under a memory limit, with a usage report
 ```
 
 The integration tests run real Moodle images against real MariaDB and PostgreSQL
@@ -195,6 +259,9 @@ are:
 - `pgsql`: PostgreSQL
 - `migrate`: a Moodle 5.0 site moved from `apache-php-office`, and a refusal on
   MariaDB 10.11
+- `noprefix`: a moved site with no table prefix, its file store hard-linked within one
+  volume; the old site's files must stay intact while the new site adds and removes
+  files
 - `office`: conversion and annotation inside web requests, and the real client IP
 
 `releases.json` records each release's tarball checksum and the commit whose

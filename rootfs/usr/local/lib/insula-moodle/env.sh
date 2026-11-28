@@ -50,9 +50,18 @@ validate_env() {
   env_matches DB_PORT '^[0-9]{1,5}$' 'a port number'
   env_matches DB_HOST '^[A-Za-z0-9._:-]+$' 'a host name or IP address (the database service name in your tenant)'
   DB_PREFIX="${DB_PREFIX-mdl_}"
-  # Moodle refuses prefixes longer than 10 characters (xmldb_table::PREFIX_MAX_LENGTH).
-  env_matches DB_PREFIX '^[a-z][a-z0-9_]{0,9}$' 'lower-case letters, digits and _, starting with a letter, at most 10 characters (e.g. mdl_)'
-  [ -n "$DB_PREFIX" ] || env_fail "DB_PREFIX must not be empty"
+  # "-" is a site whose tables have no prefix at all ($CFG->prefix = ''), which
+  # Moodle allows on MariaDB, MySQL and PostgreSQL. It is spelled out because a
+  # cleared form field may arrive as an empty value, and that must not quietly
+  # point the site at other tables.
+  if [ "$DB_PREFIX" = "-" ]; then
+    DB_PREFIX=""
+  elif [ -z "$DB_PREFIX" ]; then
+    env_fail "DB_PREFIX is empty: use mdl_ for a new site, the prefix from a moved site's config.php, or - for a site whose tables have no prefix"
+  else
+    # Moodle refuses prefixes longer than 10 characters (xmldb_table::PREFIX_MAX_LENGTH).
+    env_matches DB_PREFIX '^[a-z][a-z0-9_]{0,9}$' 'lower-case letters, digits and _, starting with a letter, at most 10 characters (e.g. mdl_), or - for no prefix'
+  fi
   DB_COLLATION="${DB_COLLATION:-utf8mb4_unicode_ci}"
   env_matches DB_COLLATION '^[a-z0-9_]+$' 'a collation name such as utf8mb4_unicode_ci'
 

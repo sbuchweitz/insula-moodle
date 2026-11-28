@@ -53,6 +53,10 @@ out="$(run_validate "${good[@]}" DB_PREFIX=Mdl_)"; rc=$?
 check "upper-case prefix refused" '[ $rc -ne 0 ]'
 out="$(run_validate "${good[@]}" DB_PREFIX=m2_)"; rc=$?
 check "a custom prefix like m2_ accepted" '[ $rc -eq 0 ] && grep -q "DB_PREFIX=m2_ " <<<"$out"'
+out="$(run_validate "${good[@]}" DB_PREFIX=-)"; rc=$?
+check "DB_PREFIX=- means no prefix" '[ $rc -eq 0 ] && grep -q "DB_PREFIX= WWWROOT" <<<"$out"'
+out="$(run_validate "${good[@]}" DB_PREFIX=)"; rc=$?
+check "an empty DB_PREFIX is refused and points at -" '[ $rc -ne 0 ] && grep -q "DB_PREFIX is empty" <<<"$out" && grep -q -- "- for a site whose tables have no prefix" <<<"$out"'
 out="$(run_validate "${good[@]}" MOODLE_BBB_SERVER_URL=https://bbb.example.test/bigbluebutton)"; rc=$?
 check "BBB URL without the secret refused" '[ $rc -ne 0 ] && grep -q "MOODLE_BBB_SHARED_SECRET is required" <<<"$out"'
 out="$(run_validate "${good[@]}" MOODLE_BBB_SERVER_URL=https://bbb.example.test/bigbluebutton MOODLE_BBB_SHARED_SECRET=s)"; rc=$?
@@ -105,6 +109,10 @@ check "pgsql: port 5432, no MySQL collation" '[ "$(jq_ dboptions.dbport)" = 5432
 check "http wwwroot leaves sslproxy off" '[ "$(jq_ sslproxy)" = false ]'
 check "BBB pinned when both variables are set" '[ "$(jq_ bigbluebuttonbn_server_url)" = https://bbb.example.test/bigbluebutton/ ] && [ "$(jq_ bigbluebuttonbn_shared_secret)" = sec ]'
 check "rendered file is not world-readable (it holds the DB password)" '[ "$(stat -c %a "$work/p2.php")" = 640 ]'
+prefix_of() { php -r '$CFG = new stdClass(); require $argv[1]; var_export($CFG->prefix);' "$1"; }
+check "prefix mdl_ when DB_PREFIX is not set" '[ "$(prefix_of "$work/p2.php")" = "'"'mdl_'"'" ]'
+render "$work/p3.php" DB_HOST=db DB_NAME=m DB_USER=u DB_PASSWORD=p MOODLE_WWWROOT=http://localhost:8080 DB_PREFIX=
+check "an empty DB_PREFIX (validated from -) renders an empty prefix, not mdl_" '[ "$(prefix_of "$work/p3.php")" = "'"''"'" ]'
 # A schedule the site set in config-local.php wins over the platform default.
 php -r '$CFG = new stdClass(); $CFG->scheduled_tasks = ["\\mod_bigbluebuttonbn\\task\\check_pending_recordings" => ["schedule" => "*/5 * * * *"]]; require $argv[1]; echo $CFG->scheduled_tasks["\\mod_bigbluebuttonbn\\task\\check_pending_recordings"]["schedule"], "|", count($CFG->scheduled_tasks);' "$work/p2.php" > "$work/sched"
 check "site's own task schedule wins, platform default still added" '[ "$(cat "$work/sched")" = "*/5 * * * *|2" ]'
@@ -147,6 +155,9 @@ check "site settings kept" '[ "$(jq_ session_handler_class)" = "\\core\\session\
 check "directorypermissions kept (octal 0777 = 511)" '[ "$(jq_ directorypermissions)" = 511 ]'
 check "path into the old data dir moved to the new one" '[ "$(jq_ tempdir)" = /var/www/moodle/moodledata/temp ]'
 check "path into the old code tree moved to code/" '[ "$(jq_ customscripts)" = /var/www/moodle/code/customscripts ]'
+sed "s/^\$CFG->prefix .*/\$CFG->prefix    = '';/" "$work/old/moodle/config.php" > "$work/old/moodle/config-noprefix.php"
+php "$lib/adopt-config.php" "$work/old/moodle/config-noprefix.php" "$work/old/moodle" /var/www/moodle "$work/local3.php" > "$work/adopt3.out" 2>&1; rc=$?
+check "a site without a table prefix reports an empty old prefix" '[ $rc -eq 0 ] && grep -qx "old_prefix=" "$work/adopt3.out"'
 printf '<?php\n$x = 1;\n' > "$work/notconfig.php"
 php "$lib/adopt-config.php" "$work/notconfig.php" "$work/old/moodle" /var/www/moodle "$work/x.php" > "$work/adopt2.out" 2>&1; rc=$?
 check "a file that is not a Moodle config.php is refused" '[ $rc -ne 0 ] && grep -q "does not look like a Moodle config.php" "$work/adopt2.out"'

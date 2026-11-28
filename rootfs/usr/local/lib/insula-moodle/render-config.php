@@ -38,7 +38,9 @@ $set['dbhost'] = env('DB_HOST');
 $set['dbname'] = env('DB_NAME');
 $set['dbuser'] = env('DB_USER');
 $set['dbpass'] = env('DB_PASSWORD');
-$set['prefix'] = env('DB_PREFIX', 'mdl_');
+// Not env(): an empty DB_PREFIX is a real value here (validate_env turns "-"
+// into it), and env() would read it as unset.
+$set['prefix'] = getenv('DB_PREFIX') === false ? 'mdl_' : getenv('DB_PREFIX');
 $dboptions = [
     'dbpersist' => 0,
     'dbport' => (int) env('DB_PORT', $dbtype === 'pgsql' ? '5432' : '3306'),

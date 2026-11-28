@@ -80,18 +80,59 @@ maria() { docker exec -i "$P-$1" mariadb -uroot -prootpw "${@:2}"; }
 msql() { docker exec -i "$P-$1" mariadb -uroot -prootpw -N -B "${3:-moodle}" -e "$2"; }
 psql_() { docker exec -i "$P-$1" psql -U moodle -d "${3:-moodle}" -X -A -t -c "$2"; }
 
+# The mount for a deployment's volume. VOLUME:DIR mounts only DIR of VOLUME,
+# the way Insula mounts a deployment's folder of the tenant's one volume: other
+# folders (another site's files) sit on the same filesystem, out of sight.
+vol_mount() {
+  local vol="$1" dst="$2"
+  case "$vol" in
+    *:*) printf '%s\n' --mount "type=volume,src=$P-${vol%%:*},dst=$dst,volume-subpath=${vol#*:}" ;;
+    *) printf '%s\n' -v "$P-$vol:$dst" ;;
+  esac
+}
+
 # moodle_start NAME IMAGE VOLUME DBNAME [EXTRA docker args/env…] — start a
-# Moodle container against the database container DBNAME.
+# Moodle container against the database container DBNAME. With MOODLE_MEMORY
+# set (e.g. 512m) it runs under that memory limit, as a deployment does.
 moodle_start() {
-  local name="$1" image="$2" vol="$3" db="$4"
+  local name="$1" image="$2" vol="$3" db="$4" cid mount mem=()
   shift 4
+  mapfile -t mount < <(vol_mount "$vol" /var/www/moodle)
+  [ -n "${MOODLE_MEMORY:-}" ] && mem=(--memory "$MOODLE_MEMORY" --memory-swap "$MOODLE_MEMORY")
   docker rm -f "$P-$name" >/dev/null 2>&1 || true
-  docker run -d --name "$P-$name" --network "$NET" --add-host "$HOST:127.0.0.1" \
-    -v "$P-$vol:/var/www/moodle" \
+  cid="$(docker run -d --name "$P-$name" --network "$NET" --add-host "$HOST:127.0.0.1" \
+    "${mount[@]}" "${mem[@]}" \
     -e DB_HOST="$P-$db" -e DB_NAME=moodle -e DB_USER=moodle -e 'DB_PASSWORD=db"pa$s\word' \
     -e MOODLE_WWWROOT="$WWWROOT" -e MOODLE_ADMIN_PASSWORD="$ADMIN_PASS" \
     -e MOODLE_ADMIN_EMAIL=admin@example.test -e MOODLE_DB_WAIT_SECONDS=60 \
-    "$@" "$image" >/dev/null
+    "$@" "$image")"
+  [ -n "${MOODLE_MEMORY:-}" ] && { mem_sample "$cid" & }
+  return 0
+}
+
+# Highest anonymous memory (what cannot be dropped like page cache) of a
+# container, sampled every second for as long as it runs.
+mem_sample() {
+  local cid="$1" max=0 a
+  while a="$(docker exec "$cid" sed -n 's/^anon //p' /sys/fs/cgroup/memory.stat 2>/dev/null)"; do
+    if [ -n "$a" ] && [ "$a" -gt "$max" ]; then
+      max="$a"
+      echo "$max" > "$LOGS/mem-$cid"
+    fi
+    sleep 1
+  done
+}
+
+# mem_note NAME WHAT — record what a container used so far (MOODLE_MEMORY runs).
+mem_note() {
+  [ -n "${MOODLE_MEMORY:-}" ] || return 0
+  local name="$1" what="$2" cid peak anon oom
+  cid="$(docker inspect -f '{{.Id}}' "$P-$name")"
+  peak="$(docker exec "$P-$name" cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo 0)"
+  anon="$(cat "$LOGS/mem-$cid" 2>/dev/null || echo 0)"
+  oom="$(docker inspect -f '{{.State.OOMKilled}}' "$P-$name")"
+  printf '%-48s peak %4d MiB (page cache included), anon max %4d MiB, OOM-killed %s\n' \
+    "$what" "$((peak / 1048576))" "$((anon / 1048576))" "$oom" | tee -a "$LOGS/memory.txt" | sed 's/^/    .. memory: /'
 }
 
 # wait_start NAME [TIMEOUT] — wait until the lifecycle finished and Apache
@@ -143,9 +184,10 @@ exit_code() { docker inspect -f '{{.State.ExitCode}}' "$P-$1"; }
 # Run a command in a stopped-or-running site's volume as www-data, using the
 # Moodle image itself (so the user and tools are the real ones).
 vol_sh() {
-  local vol="$1"
+  local vol="$1" mount
   shift
-  docker run --rm -i --entrypoint bash -v "$P-$vol:/var/www/moodle" "$IMG_NEW" -c "$*"
+  mapfile -t mount < <(vol_mount "$vol" /var/www/moodle)
+  docker run --rm -i --entrypoint bash "${mount[@]}" "$IMG_NEW" -c "$*"
 }
 # Copy a local directory into a volume path (as www-data).
 vol_put() { # vol_put VOL SRC_DIR DEST_PATH
@@ -186,7 +228,7 @@ rm_jar() { docker exec "$P-$1" rm -f "$2" >/dev/null 2>&1 || true; }
 # The database fingerprint the lifecycle uses, computed by the lifecycle's own
 # code inside the image (MariaDB track only).
 fingerprint() { # fingerprint DBCONTAINER [PREFIX] [DBTYPE]
-  local db="$1" prefix="${2:-mdl_}" type="${3:-mariadb}"
+  local db="$1" prefix="${2-mdl_}" type="${3:-mariadb}"   # "" = no prefix
   docker run --rm --network "$NET" --entrypoint bash \
     -e DB_TYPE="$type" -e DB_HOST="$P-$db" -e DB_PORT="$([ "$type" = pgsql ] && echo 5432 || echo 3306)" \
     -e DB_NAME=moodle -e DB_USER=moodle -e 'DB_PASSWORD=db"pa$s\word' -e DB_PREFIX="$prefix" \

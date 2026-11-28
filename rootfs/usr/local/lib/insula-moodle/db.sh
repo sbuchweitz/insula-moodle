@@ -65,9 +65,38 @@ db_wait() {
   done
 }
 
-# The prefix as a LIKE pattern: "_" is a wildcard there.
+# The prefix as a LIKE pattern: "_" is a wildcard there. With no prefix it is
+# "%": every table in the database is the site's, so such a site needs a
+# database of its own (Insula gives every deployment one).
 db_prefix_like() {
   printf '%s%%' "${DB_PREFIX//_/\\_}"
+}
+
+# The prefix for log lines and errors: "prefix 'mdl_'" or "no table prefix".
+db_prefix_words() {
+  if [ -n "$DB_PREFIX" ]; then
+    printf "prefix '%s'" "$DB_PREFIX"
+  else
+    printf 'no table prefix'
+  fi
+}
+
+# DB_PREFIX as the operator wrote it: "'mdl_'" or "- (no prefix)".
+db_prefix_setting() {
+  if [ -n "$DB_PREFIX" ]; then
+    printf "'%s'" "$DB_PREFIX"
+  else
+    printf -- '- (no prefix)'
+  fi
+}
+
+# "tables starting with 'mdl_'", or with no prefix simply "tables".
+db_prefix_tables() {
+  if [ -n "$DB_PREFIX" ]; then
+    printf "tables starting with '%s'" "$DB_PREFIX"
+  else
+    printf 'tables'
+  fi
 }
 
 db_schema_expr() {
@@ -132,7 +161,7 @@ db_dump() {
       # not be dumped (or later restored) wholesale.
       local tables
       tables="$(db_sql "SELECT table_name FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name LIKE '$(db_prefix_like)' ORDER BY table_name")" || return 1
-      [ -n "$tables" ] || { warn "no tables with prefix $DB_PREFIX to dump"; return 1; }
+      [ -n "$tables" ] || { warn "no $(db_prefix_tables) to dump"; return 1; }
       # shellcheck disable=SC2086 # one argument per table name
       mariadb-dump --defaults-extra-file="$DB_CLIENT_CNF" --single-transaction --quick \
         --routines --triggers --hex-blob --default-character-set=utf8mb4 --no-tablespaces \

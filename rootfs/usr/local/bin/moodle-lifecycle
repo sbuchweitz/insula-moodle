@@ -155,7 +155,7 @@ write_failed_marker() {
   local reason="$1" from="$2" to="$3" dump="$4"
   {
     printf 'UPGRADE FAILED — %s\n\n' "$(now_utc)"
-    printf 'From: %s\nTo:   %s\nDatabase: %s on %s (prefix %s)\n\n' "$from" "$to" "$DB_NAME" "$DB_HOST" "$DB_PREFIX"
+    printf 'From: %s\nTo:   %s\nDatabase: %s on %s (%s)\n\n' "$from" "$to" "$DB_NAME" "$DB_HOST" "$(db_prefix_words)"
     printf '%s\n\n' "$reason"
     printf 'The database was changed, so this container will not start Moodle again\n'
     printf 'until a person decides what happens next. Either:\n\n'
@@ -213,6 +213,28 @@ restore_previous_site() {
   log "RESTORE-PREVIOUS: done — the site is back on Moodle $(db_release)"
 }
 
+# --- a moved site with the wrong DB_PREFIX ------------------------------------
+# The prefix a moved site's own config.php uses (empty for none). Fails when
+# code/ holds no such config.php: a fresh volume, or one of this image's stubs.
+moved_site_prefix() {
+  local out
+  tree_present "$CODE_DIR" && [ -f "$CODE_DIR/config.php" ] && ! config_is_stub "$CODE_DIR" || return 1
+  out="$(php "$LIB/adopt-config.php" "$CODE_DIR/config.php" "$CODE_DIR" "$MOODLE_ROOT" "$WORK_DIR/probe-config-local.php" 2>/dev/null)" || return 1
+  printf '%s\n' "$out" | sed -n 's/^old_prefix=//p'
+}
+
+# A moved site whose tables were not found: when its config.php names another
+# prefix than DB_PREFIX, say exactly which value to set.
+refuse_moved_site_prefix() {
+  local moved
+  moved="$(moved_site_prefix)" || return 0
+  [ "$moved" != "$DB_PREFIX" ] || return 0
+  if [ -z "$moved" ]; then
+    die "the moved site's config.php has no table prefix (\$CFG->prefix = ''), but DB_PREFIX is '$DB_PREFIX'. Set DB_PREFIX to - (a single dash, meaning no prefix); nothing was changed."
+  fi
+  die "the moved site's config.php uses the table prefix '$moved', but DB_PREFIX is $(db_prefix_setting). Set DB_PREFIX=$moved; nothing was changed."
+}
+
 # --- fresh install -------------------------------------------------------------
 install_site() {
   local n
@@ -220,11 +242,15 @@ install_site() {
   # here means DB_NAME/DB_PREFIX point somewhere else — installing a new, empty
   # site over that data would be the worst possible reading of it.
   if [ -d "$DATA_DIR/filedir" ] && [ -n "$(find "$DATA_DIR/filedir" -mindepth 1 -print -quit)" ]; then
-    die "the database $DB_NAME has no Moodle site with prefix '$DB_PREFIX', but moodledata/ already holds a site's files. Check DB_HOST, DB_NAME and DB_PREFIX. A new site is never installed over existing data."
+    refuse_moved_site_prefix
+    die "the database $DB_NAME has no Moodle site with $(db_prefix_words), but moodledata/ already holds a site's files. Check DB_HOST, DB_NAME and DB_PREFIX. A new site is never installed over existing data."
   fi
   n="$(db_prefixed_table_count)"
   if [ "${n:-0}" -gt 0 ]; then
-    die "the database $DB_NAME has $n table(s) starting with '$DB_PREFIX' but no ${DB_PREFIX}config table (the remains of an interrupted install?). Drop those tables or choose another DB_PREFIX."
+    if [ -n "$DB_PREFIX" ]; then
+      die "the database $DB_NAME has $n $(db_prefix_tables) but no ${DB_PREFIX}config table (the remains of an interrupted install?). Drop those tables or choose another DB_PREFIX."
+    fi
+    die "the database $DB_NAME has $n tables but no config table. With no table prefix (DB_PREFIX -) a new site needs an empty database of its own."
   fi
   validate_install_env || die "fix the settings above and restart"
 
@@ -243,10 +269,10 @@ install_site() {
           --adminemail="$MOODLE_ADMIN_EMAIL" --fullname="$MOODLE_SITE_NAME" --shortname="$MOODLE_SITE_NAME"); then
     {
       printf 'INSTALL FAILED — %s\n\n' "$(now_utc)"
-      printf 'Installing a new Moodle %s site into %s on %s (prefix %s) failed. See the pod log.\n\n' \
-        "$image_release" "$DB_NAME" "$DB_HOST" "$DB_PREFIX"
-      printf 'The database now holds a partial site. To try again: drop every table\n'
-      printf 'starting with %s from %s, then delete this file.\n' "$DB_PREFIX" "$DB_NAME"
+      printf 'Installing a new Moodle %s site into %s on %s (%s) failed. See the pod log.\n\n' \
+        "$image_release" "$DB_NAME" "$DB_HOST" "$(db_prefix_words)"
+      printf 'The database now holds a partial site. To try again: drop all the\n'
+      printf '%s from %s, then delete this file.\n' "$(db_prefix_tables)" "$DB_NAME"
     } > "$FAILED_MARKER"
     printf 'kind=install\nfailed=%s\n' "$(now_utc)" > "$INCOMPLETE"
     rm -f "$INSTALL_IN_PROGRESS"
@@ -274,7 +300,7 @@ upgrade_site() {
     grep -v '^old_prefix=' "$WORK_DIR/adopt.log" | sed 's/^/[insula-moodle]   /'
     old_prefix="$(sed -n 's/^old_prefix=//p' "$WORK_DIR/adopt.log")"
     if [ -n "$old_prefix" ] && [ "$old_prefix" != "$DB_PREFIX" ]; then
-      die "the site's config.php uses the table prefix '$old_prefix' but DB_PREFIX is '$DB_PREFIX'. Set DB_PREFIX=$old_prefix; nothing was changed."
+      die "the site's config.php uses the table prefix '$old_prefix' but DB_PREFIX is $(db_prefix_setting). Set DB_PREFIX=$old_prefix; nothing was changed."
     fi
     adopted=yes
   fi
@@ -359,10 +385,10 @@ handle_interrupted_install() {
   fi
   {
     printf 'INSTALL FAILED — %s\n\n' "$(now_utc)"
-    printf 'Installing a new Moodle site into %s on %s (prefix %s) was interrupted\n' "$DB_NAME" "$DB_HOST" "$DB_PREFIX"
+    printf 'Installing a new Moodle site into %s on %s (%s) was interrupted\n' "$DB_NAME" "$DB_HOST" "$(db_prefix_words)"
     printf '(the container stopped while install_database.php was running).\n\n'
-    printf 'The database now holds a partial site (%s tables). To try again: drop every\n' "$n"
-    printf 'table starting with %s from %s, then delete this file.\n' "$DB_PREFIX" "$DB_NAME"
+    printf 'The database now holds a partial site (%s tables). To try again: drop all the\n' "$n"
+    printf '%s from %s, then delete this file.\n' "$(db_prefix_tables)" "$DB_NAME"
   } > "$FAILED_MARKER"
   printf 'kind=install\nfailed=%s\n' "$(now_utc)" > "$INCOMPLETE"
   die "a fresh install was interrupted and left $n partial table(s). See $FAILED_MARKER."
@@ -402,7 +428,7 @@ check_site_stamp() {
   if [ -f "$SITE_STAMP" ]; then
     stamped="$(tr -d '[:space:]' < "$SITE_STAMP")"
     if [ -n "$stamped" ] && [ "$stamped" != "$site_ident" ]; then
-      die "moodledata/ belongs to another Moodle site than the one in $DB_NAME (prefix $DB_PREFIX): site $stamped vs $site_ident. Check DB_NAME and DB_PREFIX. Delete moodledata/.insula-site only if this data really belongs to that database."
+      die "moodledata/ belongs to another Moodle site than the one in $DB_NAME ($(db_prefix_words)): site $stamped vs $site_ident. Check DB_NAME and DB_PREFIX. Delete moodledata/.insula-site only if this data really belongs to that database."
     fi
   fi
 }
@@ -421,7 +447,7 @@ retry_incomplete() {
   if [ "$kind" = install ]; then
     n="$(db_prefixed_table_count)"
     if [ "${n:-0}" -gt 0 ]; then
-      die "the failed install left $n table(s) starting with '$DB_PREFIX' in $DB_NAME. Drop them before trying again (UPGRADE-FAILED.txt was deleted, but the partial site is still there)."
+      die "the failed install left $n $(db_prefix_tables) in $DB_NAME. Drop them before trying again (UPGRADE-FAILED.txt was deleted, but the partial site is still there)."
     fi
     rm -f "$INCOMPLETE"
     return 0
@@ -468,7 +494,7 @@ main() {
     maint_step "Waiting for the database"
   fi
   db_wait || die "the database is not reachable; Moodle was not started"
-  log "database: $DB_TYPE $(db_server_version) at $DB_HOST:$DB_PORT, database $DB_NAME, prefix $DB_PREFIX"
+  log "database: $DB_TYPE $(db_server_version) at $DB_HOST:$DB_PORT, database $DB_NAME, $(db_prefix_words)"
 
   if [ -f "$RESTORE_REQUEST" ]; then
     restore_previous_site

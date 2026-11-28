@@ -48,13 +48,13 @@
   "resources": {
     "minimum": {
       "cpu": "0.25",
-      "memory": "1Gi",
-      "storage": "10Gi"
+      "memory": "512Mi",
+      "storage": "2Gi"
     },
     "recommended": {
       "cpu": "1.00",
-      "memory": "2Gi",
-      "storage": "30Gi"
+      "memory": "512Mi",
+      "storage": "10Gi"
     }
   },
   "health_check": {
@@ -118,7 +118,7 @@
       "label": "Table prefix",
       "type": "string",
       "default": "mdl_",
-      "description": "Prefix of Moodle's tables. Keep mdl_ for a new site; a moved site must use the prefix from its config.php.",
+      "description": "Prefix of Moodle's tables. Keep mdl_ for a new site; a moved site must use the prefix from its config.php, or - (a single dash) when its tables have no prefix.",
       "advanced": true
     },
     {
@@ -224,8 +224,8 @@
       "key": "PHP_FPM_PM_MAX_CHILDREN",
       "label": "PHP workers",
       "type": "integer",
-      "default": 10,
-      "description": "How many requests are handled at once. Each worker may use up to the PHP memory limit — raise the deployment's memory with it."
+      "default": 5,
+      "description": "How many requests are handled at once. Each worker may use up to the PHP memory limit — raise the deployment's memory with it (5 fit in 512Mi, 20 in 1Gi)."
     },
     {
       "key": "PHP_FPM_PM_CONTROL",

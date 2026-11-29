@@ -119,6 +119,14 @@ db_prefixed_table_count() {
   db_sql "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = $(db_schema_expr) AND table_name LIKE '$(db_prefix_like)'"
 }
 
+# MariaDB/MySQL: one "collation<TAB>tables" line per collation the site's
+# tables use, the most used first. Nothing for PostgreSQL, whose tables carry
+# no collation of their own.
+db_table_collations() {
+  case "$DB_TYPE" in mariadb|mysqli) ;; *) return 0 ;; esac
+  db_sql "SELECT table_collation, COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name LIKE '$(db_prefix_like)' AND table_collation IS NOT NULL GROUP BY table_collation ORDER BY COUNT(*) DESC, table_collation"
+}
+
 db_core_version() {
   db_sql "SELECT value FROM ${DB_PREFIX}config WHERE name = 'version'"
 }

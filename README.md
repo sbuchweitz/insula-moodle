@@ -111,7 +111,7 @@ untouched field gets the default shown.
 | `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` | required | The tenant's database deployment |
 | `DB_PORT` | 3306 / 5432 | |
 | `DB_PREFIX` | `mdl_` | A moved site keeps the prefix from its `config.php`; `-` (a single dash) for a site whose tables have no prefix, which then needs a database of its own |
-| `DB_COLLATION` | `utf8mb4_unicode_ci` | MariaDB/MySQL; Insula creates databases with it |
+| `DB_COLLATION` | `utf8mb4_unicode_ci` | MariaDB/MySQL: the collation of the site's tables, which Moodle also gives every table it creates later. Insula creates databases with the default; a moved site often uses `utf8mb4_general_ci` (the old `config.php`'s `dboptions['dbcollation']` says which). An upgrade with a mismatch is refused and names the value; a normal start only warns |
 | `MOODLE_BBB_SERVER_URL`, `MOODLE_BBB_SHARED_SECRET` | empty | Optional, both or neither: pins BigBlueButton so it cannot be edited (editing it in Moodle resets every recording) |
 | `MOODLE_CRON` | `true` | Moodle cron inside the container, every minute |
 | `MOODLE_ADMIN_USER`, `MOODLE_ADMIN_EMAIL`, `MOODLE_SITE_NAME`, `MOODLE_LANG` | `admin`, –, `Moodle`, `en` | **Install only**, ignored afterwards |
@@ -187,6 +187,8 @@ fallback at every step: turn its maintenance mode off and it is back.
 3. **Create the Moodle deployment** in Insula, on a folder of the tenant's volume:
    - `DB_*` pointing at the new database;
    - `DB_PREFIX` = the old `config.php`'s `$CFG->prefix`, or `-` if that is `''`;
+   - `DB_COLLATION` = the collation of the old site's tables (its `config.php`'s
+     `dboptions['dbcollation']`, often `utf8mb4_general_ci` on older sites);
    - `MOODLE_WWWROOT` = the site's URL;
    - the old deployment's `PHP_*` settings that differ from the defaults (upload and
      post size, memory limit, execution time, `PHP_MAX_INPUT_VARS`, timezone, PHP
@@ -231,8 +233,14 @@ fallback at every step: turn its maintenance mode off and it is back.
    - upgrades the site to this release (Moodle 4.4 or later upgrades to 5.3
      directly).
 
-   If `DB_PREFIX` does not match the old `config.php`, the start refuses without
-   changing anything and names the value to set.
+   If `DB_PREFIX` does not match the old `config.php`, or `DB_COLLATION` the
+   collation of the site's tables, the start refuses before the upgrade begins and
+   names the value to set. Left mismatched, the upgrade would create Moodle's new
+   tables in a second collation, and queries comparing text across the two fail
+   with "Illegal mix of collations". A site that already runs is only warned about
+   on a normal restart, and so is one whose tables are already mixed: Moodle's
+   `php admin/cli/mysql_collation.php --collation=…` (run in `code/`) converts the
+   rest.
 6. **Check the site, then switch the domain's route** to the new deployment. Remove
    the old deployment once you are satisfied. Removing it frees only what the new
    site no longer uses: files the two share stay, because the new site still links
@@ -270,6 +278,9 @@ are:
   files
 - `leftovers`: a moved site with a dead notification output (refused before any
   change), then a failed upgrade that succeeds on the retry and leaves maintenance mode
+- `collation`: a site whose tables use another collation than `DB_COLLATION`
+  (an upgrade refused before it starts, a plain restart only warned), the upgrade with
+  the right value, and an already mixed site (a warning)
 - `bbb`: the bundled recording-sync plugin against a stand-in BigBlueButton server in
   both reply dialects and while it is down, and the request load before and after
 - `office`: conversion and annotation inside web requests, and the real client IP

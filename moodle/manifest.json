@@ -126,7 +126,7 @@
       "label": "Database collation",
       "type": "string",
       "default": "utf8mb4_unicode_ci",
-      "description": "MariaDB/MySQL only. Must match the database's collation; databases created by Insula use utf8mb4_unicode_ci.",
+      "description": "MariaDB/MySQL only. The collation of the site's tables, also given to every table Moodle creates later. Keep the default for a new site; a moved site must use its tables' collation (often utf8mb4_general_ci, see its config.php's dbcollation). An upgrade with a mismatch is refused and names the value.",
       "advanced": true
     },
     {

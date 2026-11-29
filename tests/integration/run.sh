@@ -7,7 +7,7 @@
 # Usage: tests/integration/run.sh [TRACK…]   (default: all tracks)
 #   IMG_OLD / IMG_NEW  the two images of consecutive point releases
 #                      (default insula-moodle:5.3.0-local / :5.3.1-local)
-# Tracks: install upgrade sticky undo interrupt inputs pgsql migrate noprefix leftovers bbb office
+# Tracks: install upgrade sticky undo interrupt inputs pgsql migrate noprefix leftovers collation bbb office
 #   MOODLE_MEMORY      run every Moodle container under this memory limit
 #                      (e.g. 512m) and report what each step used
 # shellcheck disable=SC2034 # fp0, rc and friends are read inside the check strings eval runs
@@ -643,6 +643,49 @@ track_leftovers() {
 }
 
 # ----------------------------------------------------------------------------
+# A site whose tables use another collation than DB_COLLATION, as moved sites
+# often do (utf8mb4_general_ci). Started anyway, Moodle would create the next
+# upgrade's tables in DB_COLLATION, and queries comparing text across the two
+# then fail with "Illegal mix of collations". Production ran into it.
+track_collation() {
+  section "collation: tables in another collation than DB_COLLATION"
+  colls() { msql cdb "SELECT GROUP_CONCAT(DISTINCT table_collation ORDER BY table_collation) FROM information_schema.tables WHERE table_schema='moodle' AND table_name LIKE 'mdl%'"; }
+  db_up cdb mariadb
+  moodle_start c1 "$IMG_OLD" vc cdb -e DB_COLLATION=utf8mb4_general_ci
+  wait_start c1 300 || { bad "5.3.0 site did not install"; return; }
+  check "a site installed with DB_COLLATION=utf8mb4_general_ci has every table in it" '[ "$(colls)" = utf8mb4_general_ci ]'
+  docker stop "$P-c1" >/dev/null
+
+  local fp0
+  fp0="$(fingerprint cdb)"
+  moodle_start c1 "$IMG_NEW" vc cdb
+  wait_start c1 120; rc=$?; check "upgrade with the default DB_COLLATION: refuses, names the value to set" '[ $rc -eq 1 ] && logs c1 | grep -q "tables use the collation utf8mb4_general_ci" && logs c1 | grep -q "Set DB_COLLATION=utf8mb4_general_ci; the upgrade was not started"'
+  check "nothing changed: database, code, no dump taken" '[ "$(fingerprint cdb)" = "$fp0" ] && [ "$(code_id vc)" = "$OLD_ID" ] && ! vol_sh vc "ls /var/www/moodle/backups/db-before-*.sql.gz" >/dev/null 2>&1'
+
+  moodle_start c1 "$IMG_NEW" vc cdb -e DB_COLLATION=utf8mb4_general_ci
+  wait_start c1 600; rc=$?; check "with DB_COLLATION=utf8mb4_general_ci: upgraded to 5.3.1, no warning" '[ $rc -eq 0 ] && logs c1 | grep -q "upgraded to Moodle 5.3.1" && ! logs c1 | grep -q "use another collation"'
+  probe_install c1 vc insulaprobe-v1
+  check "a table created afterwards (an add-on's) gets utf8mb4_general_ci too" '[ "$(msql cdb "SELECT table_collation FROM information_schema.tables WHERE table_schema=\"moodle\" AND table_name=\"mdl_local_insulaprobe\"")" = utf8mb4_general_ci ] && [ "$(colls)" = utf8mb4_general_ci ]'
+  check "status checks OK" 'checks_ok c1'
+
+  # A site that is mixed already (what an upgrade with the wrong value left
+  # behind) starts, and says how to convert the rest.
+  msql cdb "ALTER TABLE mdl_local_insulaprobe CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+  moodle_start c1 "$IMG_NEW" vc cdb -e DB_COLLATION=utf8mb4_general_ci
+  wait_start c1 300; rc=$?; check "an already mixed site starts, names the count and Moodle's conversion tool" '[ $rc -eq 0 ] && logs c1 | grep -q "1 of the site.s [0-9]* tables use another collation than utf8mb4_general_ci: utf8mb4_unicode_ci (1)" && logs c1 | grep -q "mysql_collation.php --collation=utf8mb4_general_ci"'
+  mcli c1 admin/cli/mysql_collation.php --collation=utf8mb4_general_ci > "$LOGS/collation-convert.log" 2>&1
+  moodle_start c1 "$IMG_NEW" vc cdb -e DB_COLLATION=utf8mb4_general_ci
+  wait_start c1 300; rc=$?; check "after that conversion: one collation, no warning, nothing to do" '[ $rc -eq 0 ] && [ "$(colls)" = utf8mb4_general_ci ] && ! logs c1 | grep -q "use another collation" && logs c1 | grep -q "nothing to do"'
+
+  # DB_COLLATION changed on a site that runs: a restart creates no tables, so it
+  # is not taken down, but it says what to set and that the next upgrade waits.
+  fp0="$(fingerprint cdb)"
+  moodle_start c1 "$IMG_NEW" vc cdb -e DB_COLLATION=utf8mb4_unicode_ci
+  wait_start c1 300; rc=$?; check "DB_COLLATION changed later: the restart still serves, warns with the value to set" '[ $rc -eq 0 ] && logs c1 | grep -q "nothing to do" && logs c1 | grep -q "WARNING: the site.s tables use the collation utf8mb4_general_ci.*Set DB_COLLATION=utf8mb4_general_ci. Until then the next upgrade is refused" && [ "$(mcurl c1 -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ] && [ "$(fingerprint cdb)" = "$fp0" ]'
+  docker rm -f "$P-c1" >/dev/null
+}
+
+# ----------------------------------------------------------------------------
 # local_bbbrecordingsync against a stand-in BigBlueButton server, in both ways a
 # server says "none of these" (a hosted service seen in production leaves out the
 # <recordings> element), and while it is down. The fixed plugin reaches a site
@@ -778,7 +821,7 @@ PHP
 }
 
 TRACKS=("$@")
-[ "${#TRACKS[@]}" -gt 0 ] || TRACKS=(install upgrade sticky undo interrupt inputs pgsql migrate noprefix leftovers bbb office)
+[ "${#TRACKS[@]}" -gt 0 ] || TRACKS=(install upgrade sticky undo interrupt inputs pgsql migrate noprefix leftovers collation bbb office)
 for t in "${TRACKS[@]}"; do
   "track_$t"
 done

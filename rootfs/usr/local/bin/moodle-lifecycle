@@ -248,6 +248,38 @@ refuse_moved_site_prefix() {
   die "the moved site's config.php uses the table prefix '$moved', but DB_PREFIX is $(db_prefix_setting). Set DB_PREFIX=$moved; nothing was changed."
 }
 
+# --- tables in another collation than DB_COLLATION -----------------------------
+# Moodle creates every new table and column in $CFG->dboptions['dbcollation'],
+# which this image sets from DB_COLLATION. A site whose tables use another one
+# (a moved site: older ones often use utf8mb4_general_ci) would get its next
+# upgrade's new tables in a second collation, and a query that compares text
+# across the two then fails with "Illegal mix of collations".
+#
+# check_table_collation STEP — STEP is what is about to run ("the upgrade",
+# "the retry"): refused, before it starts. Without STEP (a normal start, which
+# creates no tables) only a warning: a site that ran yesterday is not taken
+# down by a restart. A site that is already mixed gets a warning either way.
+check_table_collation() {
+  local step="${1:-}" rows main main_n total=0 n others
+  if ! rows="$(db_table_collations)"; then
+    warn "could not read the collation of the site's tables; not checked against DB_COLLATION"
+    return 0
+  fi
+  [ -n "$rows" ] || return 0
+  IFS=$'\t' read -r main main_n <<< "$rows"
+  while IFS=$'\t' read -r _ n; do total=$((total + n)); done <<< "$rows"
+  if [ "$main" != "$DB_COLLATION" ]; then
+    local why="the site's tables use the collation $main ($main_n of $total), but DB_COLLATION is $DB_COLLATION. Moodle creates every new table in $DB_COLLATION, and queries comparing text across the two then fail (\"Illegal mix of collations\")."
+    [ -z "$step" ] || die "$why Set DB_COLLATION=$main; $step was not started."
+    warn "$why Set DB_COLLATION=$main. Until then the next upgrade is refused, and an add-on installed meanwhile gets its tables in $DB_COLLATION."
+    return 0
+  fi
+  others="$(tail -n +2 <<< "$rows" | awk -F'\t' '{ printf "%s%s (%s)", sep, $1, $2; sep = ", " }')"
+  if [ -n "$others" ]; then
+    warn "$((total - main_n)) of the site's $total tables use another collation than $DB_COLLATION: $others. Queries comparing text across them can fail (\"Illegal mix of collations\"). Convert them in code/: php admin/cli/mysql_collation.php --collation=$DB_COLLATION"
+  fi
+}
+
 # --- notification outputs whose code is gone ----------------------------------
 # Moodle stops half way through an upgrade, after the database has changed,
 # when a notification output (message processor) is still registered but its
@@ -547,6 +579,7 @@ main() {
   fi
   recover_interrupted_swap
   if [ -f "$INCOMPLETE" ]; then
+    check_table_collation "the retry"
     retry_incomplete
   fi
 
@@ -574,6 +607,7 @@ main() {
   if [ "$tree_id" = "$image_id" ] && [ "$cmp" -eq 0 ]; then
     write_config_stub "$CODE_DIR"
     stamp_site
+    check_table_collation
     log "code and database are on Moodle $image_release; nothing to do"
     # Not run here on purpose (that is the site admin's call), but said: an
     # add-on plugin dropped into code/ waits for Site administration >
@@ -588,6 +622,7 @@ main() {
   if [ "$cmp" -eq 0 ] && [ -n "$tree_id" ]; then
     warn "the code on the volume differs from this image's although both are Moodle $image_release; replacing it"
   fi
+  check_table_collation "the upgrade"
   upgrade_site "$site_core" "$site_release"
   stamp_site
 }

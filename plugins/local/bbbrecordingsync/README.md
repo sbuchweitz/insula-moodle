@@ -22,8 +22,12 @@ An hourly task, "Resolve BigBlueButton recordings stuck after a server change", 
 | answered without it, newer | back to awaiting, so it ages out like any pending recording |
 | did not answer (down, wrong secret during a rotation) | left in RESET, retried next hour |
 
-"Answered without it" uses the module's own check (`recording_proxy::fetch_missing_recordings`), the same rule
-the module applies when listing recordings since MDL-80225, so a failed request never hides real recordings.
+"Answered without it" is the rule the module applies when listing recordings since MDL-80225
+(`recording_proxy::fetch_missing_recordings`), so a failed request never hides real recordings. One addition: the
+module only counts a reply that has a `<recordings>` element. BigBlueButton itself always sends one (empty when
+nothing matches), but some hosted services that speak its API answer `SUCCESS` / `noRecordings` without it. Read the
+module's way, such a server never answers, and every RESET recording stays queried. This plugin counts that reply
+as "none of these" too (1.1). Anything else (no reply, `FAILED`, an unreadable body) is still "did not answer".
 Each row is read again right before it is changed and skipped if it left RESET in the meantime, so changes made
 while the server was being queried are kept. It only changes `status` (and `timemodified`) and stores nothing.
 

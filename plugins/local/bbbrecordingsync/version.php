@@ -25,8 +25,8 @@
 defined('MOODLE_INTERNAL') || die();
 
 $plugin->component = 'local_bbbrecordingsync';
-$plugin->version = 2026111800;
+$plugin->version = 2026112900;
 $plugin->requires = 2025041400; // Moodle 5.0.
 $plugin->maturity = MATURITY_STABLE;
-$plugin->release = '1.0';
+$plugin->release = '1.1';
 $plugin->dependencies = ['mod_bigbluebuttonbn' => ANY_VERSION];

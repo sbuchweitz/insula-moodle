@@ -152,7 +152,7 @@ prune_dumps() {
 }
 
 write_failed_marker() {
-  local reason="$1" from="$2" to="$3" dump="$4"
+  local reason="$1" from="$2" to="$3" dump="$4" adopted="${5:-}"
   {
     printf 'UPGRADE FAILED — %s\n\n' "$(now_utc)"
     printf 'From: %s\nTo:   %s\nDatabase: %s on %s (%s)\n\n' "$from" "$to" "$DB_NAME" "$DB_HOST" "$(db_prefix_words)"
@@ -169,7 +169,20 @@ write_failed_marker() {
     printf '           %s\n' "${dump:-<no dump>}"
     printf '         and backups/code-previous is put back as code/.\n'
   } > "$FAILED_MARKER"
-  printf 'kind=upgrade\nfrom_release=%s\nto_release=%s\ndump=%s\nfailed=%s\n' "$from" "$to" "$dump" "$(now_utc)" > "$INCOMPLETE"
+  printf 'kind=upgrade\nfrom_release=%s\nto_release=%s\ndump=%s\nfailed=%s\nadopted=%s\n' \
+    "$from" "$to" "$dump" "$(now_utc)" "$adopted" > "$INCOMPLETE"
+}
+
+# Moving a site means freezing the old one first (CLI maintenance mode), and
+# that flag lives in moodledata, so it arrives with the copy. Left there, the
+# moved site would answer every visitor with the maintenance page, and Moodle's
+# cron would stay suspended, after a successful move, also one that only
+# succeeded on a retry.
+clear_copied_maintenance_flag() {
+  if [ -f "$DATA_DIR/climaintenance.html" ]; then
+    rm -f "$DATA_DIR/climaintenance.html"
+    log "the moved site arrived in CLI maintenance mode (copied from the old site); turned it off"
+  fi
 }
 
 # --- RESTORE-PREVIOUS ---------------------------------------------------------
@@ -233,6 +246,28 @@ refuse_moved_site_prefix() {
     die "the moved site's config.php has no table prefix (\$CFG->prefix = ''), but DB_PREFIX is '$DB_PREFIX'. Set DB_PREFIX to - (a single dash, meaning no prefix); nothing was changed."
   fi
   die "the moved site's config.php uses the table prefix '$moved', but DB_PREFIX is $(db_prefix_setting). Set DB_PREFIX=$moved; nothing was changed."
+}
+
+# --- notification outputs whose code is gone ----------------------------------
+# Moodle stops half way through an upgrade, after the database has changed,
+# when a notification output (message processor) is still registered but its
+# code is gone: "Unknown message processor type jabber". Moodle removed Jabber
+# in 4.x; a site upgraded since then without uninstalling it still lists it.
+# Found before anything is touched, that is a refusal instead of a half-done
+# upgrade. Its code may come from this image or from the site's own tree.
+refuse_dead_message_outputs() {
+  local names name root dead=() list
+  names="$(db_sql "SELECT name FROM ${DB_PREFIX}message_processors ORDER BY name")" || return 0
+  for name in $names; do
+    case "$name" in *[!a-z0-9_]*) continue ;; esac
+    for root in "$MOODLE_SRC_DIR/public" "$MOODLE_SRC_DIR" "$CODE_DIR/public" "$CODE_DIR"; do
+      [ -f "$root/message/output/$name/message_output_$name.php" ] && continue 2
+    done
+    dead+=("$name")
+  done
+  [ "${#dead[@]}" -gt 0 ] || return 0
+  list="$(printf 'message_%s,' "${dead[@]}")"
+  die "the site still has the notification output(s) ${dead[*]} registered, but their code is gone (removed from Moodle and never uninstalled). Moodle stops on that half way through an upgrade. Nothing was changed. Uninstall them on the site as it runs now (the old site, when moving one; otherwise roll the version back in Insula first): Site administration > Plugins > Plugins overview, or php admin/cli/uninstall_plugins.php --plugins=${list%,} --run. Then start again."
 }
 
 # --- fresh install -------------------------------------------------------------
@@ -304,6 +339,7 @@ upgrade_site() {
     fi
     adopted=yes
   fi
+  refuse_dead_message_outputs
 
   maint_step "Backing up the database"
   fp_before="$(db_fingerprint)"
@@ -340,13 +376,10 @@ upgrade_site() {
 
   if [ "$rc" -eq 0 ]; then
     (cd "$CODE_DIR" && moodle_php admin/cli/purge_caches.php) || warn "purging caches failed; Moodle rebuilds them as needed"
-    # Moving a site means freezing the old one first (CLI maintenance mode),
-    # and that flag lives in moodledata — so it arrives with the copy. Left
-    # there, the moved site would answer every visitor with the maintenance
-    # page after a successful move.
-    if [ -n "$adopted" ] && [ -f "$DATA_DIR/climaintenance.html" ]; then
-      rm -f "$DATA_DIR/climaintenance.html"
-      log "the moved site arrived in CLI maintenance mode (copied from the old site); turned it off"
+    # A retry that found another version selected comes through here with a
+    # stub config.php, so the moved-site fact comes from its failure record.
+    if [ -n "$adopted" ] || [ -n "${RETRY_ADOPTED:-}" ]; then
+      clear_copied_maintenance_flag
     fi
     rm -f "$IN_PROGRESS"
     prune_dumps "$dump"
@@ -366,7 +399,7 @@ upgrade_site() {
     die "Moodle refused the upgrade to $image_release before changing anything (see above). The previous code is back and the database is untouched; fix the cause, or roll the deployment back to the previous version in Insula."
   fi
   write_failed_marker "upgrade.php exited with status $rc. Last lines:
-$tail_lines" "$site_release" "$image_release" "$dump"
+$tail_lines" "$site_release" "$image_release" "$dump" "${adopted:-${RETRY_ADOPTED:-}}"
   rm -f "$IN_PROGRESS"
   die "the upgrade to $image_release failed after it changed the database. See $FAILED_MARKER for how to retry or undo."
 }
@@ -398,8 +431,9 @@ handle_interrupted_install() {
 # database never changed, putting the old tree back is safe and the upgrade can
 # simply run again; otherwise it is a failure for a person to decide on.
 handle_interrupted_upgrade() {
-  local fp_then fp_now from to dump
+  local fp_then fp_now from to dump adopted
   fp_then="$(sed -n 's/^fingerprint=//p' "$IN_PROGRESS")"
+  adopted="$(sed -n 's/^adopted=//p' "$IN_PROGRESS")"
   from="$(sed -n 's/^from_release=//p' "$IN_PROGRESS")"
   to="$(sed -n 's/^to_release=//p' "$IN_PROGRESS")"
   dump="$(sed -n 's/^dump=//p' "$IN_PROGRESS")"
@@ -410,7 +444,7 @@ handle_interrupted_upgrade() {
     rm -f "$IN_PROGRESS"
     return 0
   fi
-  write_failed_marker "The upgrade was interrupted (the container stopped while upgrade.php was running)." "$from" "$to" "$dump"
+  write_failed_marker "The upgrade was interrupted (the container stopped while upgrade.php was running)." "$from" "$to" "$dump" "$adopted"
   rm -f "$IN_PROGRESS"
   die "an upgrade from $from to $to was interrupted after it changed the database. See $FAILED_MARKER."
 }
@@ -454,6 +488,7 @@ retry_incomplete() {
   fi
   from="$(sed -n 's/^from_release=//p' "$INCOMPLETE")"
   dump="$(sed -n 's/^dump=//p' "$INCOMPLETE")"
+  RETRY_ADOPTED="$(sed -n 's/^adopted=//p' "$INCOMPLETE")"
   if [ "$(tree_code_id "$CODE_DIR")" != "$image_id" ]; then
     # Another version was selected meanwhile: the normal upgrade path takes over.
     log "retrying the failed upgrade from $from with Moodle $image_release"
@@ -468,10 +503,11 @@ retry_incomplete() {
   set -e
   if [ "$rc" -ne 0 ]; then
     write_failed_marker "The retried upgrade.php exited with status $rc. Last lines:
-$(grep -v '^[[:space:]]*$' "$WORK_DIR/upgrade.log" | tail -n 15)" "$from" "$image_release" "$dump"
+$(grep -v '^[[:space:]]*$' "$WORK_DIR/upgrade.log" | tail -n 15)" "$from" "$image_release" "$dump" "$RETRY_ADOPTED"
     die "the retried upgrade to $image_release failed again. See $FAILED_MARKER."
   fi
   (cd "$CODE_DIR" && moodle_php admin/cli/purge_caches.php) || warn "purging caches failed; Moodle rebuilds them as needed"
+  [ -n "$RETRY_ADOPTED" ] && clear_copied_maintenance_flag
   rm -f "$INCOMPLETE"
   [ -n "$dump" ] && prune_dumps "$dump"
   log "upgraded to Moodle $image_release (retry)"

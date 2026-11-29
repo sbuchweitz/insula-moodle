@@ -7,7 +7,7 @@
 # Usage: tests/integration/run.sh [TRACK…]   (default: all tracks)
 #   IMG_OLD / IMG_NEW  the two images of consecutive point releases
 #                      (default insula-moodle:5.3.0-local / :5.3.1-local)
-# Tracks: install upgrade sticky undo interrupt inputs pgsql migrate noprefix office
+# Tracks: install upgrade sticky undo interrupt inputs pgsql migrate noprefix leftovers bbb office
 #   MOODLE_MEMORY      run every Moodle container under this memory limit
 #                      (e.g. 512m) and report what each step used
 # shellcheck disable=SC2034 # fp0, rc and friends are read inside the check strings eval runs
@@ -584,6 +584,156 @@ PHP
 }
 
 # ----------------------------------------------------------------------------
+# What a real move ran into in production: a site that never uninstalled a
+# notification output Moodle removed long ago, and a failed upgrade of a moved
+# site that only succeeds on the retry.
+track_leftovers() {
+  section "moved site with leftovers: a dead notification output, then a retried upgrade"
+  local ver=5.0.2
+  db_up ldb mariadb
+  maria ldb -e "CREATE DATABASE old CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL ON old.* TO 'moodle'@'%';"
+  docker run --rm -u 0 -v "$P-loldata:/d" --entrypoint chown "$IMG_NEW" 33:33 /d
+  docker run -d --name "$P-lold" --network "$NET" --add-host "old.example.test:127.0.0.1" \
+    -e PHP_MAX_INPUT_VARS=5000 -v "$P-loldhtml:/var/www/html" -v "$P-loldata:/var/www/moodledata" "$OFFICE_IMAGE" >/dev/null
+  docker exec "$P-lold" sh -c "curl -fsSL https://download.moodle.org/download.php/direct/stable500/moodle-$ver.tgz | tar -xz --strip-components=1 -C /var/www/html" \
+    || { bad "could not download Moodle $ver"; return; }
+  docker exec "$P-lold" php /var/www/html/admin/cli/install.php --non-interactive --agree-license \
+    --wwwroot=http://old.example.test:8080 --dataroot=/var/www/moodledata --dbtype=mariadb --dbhost="$P-ldb" \
+    --dbname=old --dbuser=moodle --dbpass='db"pa$s\word' --prefix=m_ --fullname="Old site" --shortname=old \
+    --adminpass='0ld!admin' --adminemail=admin@example.test > "$LOGS/lold-install.log" 2>&1
+  tar -C "$FIX/insulaprobe-v1" -cf - . | docker exec -i "$P-lold" sh -c 'mkdir -p /var/www/html/local/insulaprobe && tar -xf - -C /var/www/html/local/insulaprobe'
+  docker exec "$P-lold" php /var/www/html/admin/cli/upgrade.php --non-interactive > "$LOGS/lold-plugins.log" 2>&1
+  # That site's leftovers: Jabber's processor row, version and a provider setting.
+  msql ldb "INSERT INTO m_message_processors (name, enabled) VALUES ('jabber', 1); INSERT INTO m_config_plugins (plugin, name, value) VALUES ('message_jabber', 'version', '2021051700'), ('message', 'jabber_provider_moodle_instantmessage_locked', '0')" old
+  check "old site on $ver with the add-on and a dead Jabber output" '[ "$(msql ldb "SELECT value FROM m_config_plugins WHERE plugin=\"local_insulaprobe\" AND name=\"version\"" old)" = 2026010100 ] && [ "$(msql ldb "SELECT COUNT(*) FROM m_message_processors WHERE name=\"jabber\"" old)" = 1 ]'
+
+  copy_old() {
+    maria ldb -e "DROP DATABASE IF EXISTS moodle; CREATE DATABASE moodle CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci; GRANT ALL ON moodle.* TO 'moodle'@'%';"
+    docker exec "$P-ldb" sh -c "mariadb-dump -uroot -prootpw --single-transaction old | mariadb -uroot -prootpw moodle"
+  }
+  docker exec "$P-lold" php /var/www/html/admin/cli/maintenance.php --enable >/dev/null
+  copy_old
+  docker run --rm -v "$P-loldhtml:/src/code:ro" -v "$P-loldata:/src/moodledata:ro" -v "$P-vl:/var/www/moodle" \
+    --entrypoint bash "$IMG_NEW" -c 'cp -a /src/code /var/www/moodle/code && cp -a /src/moodledata /var/www/moodle/moodledata'
+
+  local fp0
+  fp0="$(fingerprint ldb m_)"
+  moodle_start lft "$IMG_NEW" vl ldb -e DB_PREFIX=m_
+  wait_start lft 300; rc=$?; check "dead notification output: refused, named, with the uninstall command" '[ $rc -eq 1 ] && logs lft | grep -q "notification output(s) jabber registered" && logs lft | grep -q "uninstall_plugins.php --plugins=message_jabber --run" && logs lft | grep -q "Nothing was changed"'
+  check "nothing was changed: database, code tree, config.php" '[ "$(fingerprint ldb m_)" = "$fp0" ] && vol_sh vl "[ -f /var/www/moodle/code/version.php ] && [ ! -e /var/www/moodle/code/public ] && grep -q old.example.test /var/www/moodle/code/config.php && [ ! -e /var/www/moodle/config-local.php ] && [ ! -e /var/www/moodle/backups/UPGRADE-FAILED.txt ]"'
+
+  # The remedy the message names, on the old site.
+  docker exec "$P-lold" php /var/www/html/admin/cli/uninstall_plugins.php --plugins=message_jabber --run > "$LOGS/lold-uninstall.log" 2>&1
+  check "the old site's own uninstaller removes it" '[ "$(msql ldb "SELECT COUNT(*) FROM m_message_processors WHERE name=\"jabber\"" old)" = 0 ] && [ "$(msql ldb "SELECT COUNT(*) FROM m_config_plugins WHERE plugin=\"message_jabber\" OR name LIKE \"jabber%\"" old)" = 0 ]'
+  copy_old
+
+  # Then an add-on whose upgrade step throws: the upgrade fails after the
+  # database changed, with the old site's maintenance flag still in moodledata.
+  vol_put vl "$FIX/insulaprobe-v2-throws" /var/www/moodle/code/local/insulaprobe
+  moodle_start lft "$IMG_NEW" vl ldb -e DB_PREFIX=m_
+  wait_start lft 900; rc=$?; check "moved site, failing add-on step: fails after the database changed" '[ $rc -eq 1 ] && logs lft | grep -q "failed after it changed the database"'
+  check "the failure record remembers the site was moved" 'vol_sh vl "grep -qx adopted=yes /var/www/moodle/backups/upgrade-incomplete.txt && [ -f /var/www/moodle/moodledata/climaintenance.html ]"'
+
+  vol_put vl "$FIX/insulaprobe-v2-good" /var/www/moodle/code/public/local/insulaprobe
+  vol_sh vl 'rm -f /var/www/moodle/backups/UPGRADE-FAILED.txt'
+  moodle_start lft "$IMG_NEW" vl ldb -e DB_PREFIX=m_
+  wait_start lft 900; rc=$?; check "RETRY of the moved site completes" '[ $rc -eq 0 ] && logs lft | grep -q "upgraded to Moodle 5.3.1 (Build: [0-9]*) (retry)"'
+  check "and turns off the maintenance mode copied from the old site" 'logs lft | grep -q "arrived in CLI maintenance mode" && vol_sh vl "[ ! -e /var/www/moodle/moodledata/climaintenance.html ]" && [ "$(mcurl lft -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ]'
+  check "the old admin password works, cron runs (status checks OK)" 'login lft admin "0ld!admin" && checks_ok lft'
+}
+
+# ----------------------------------------------------------------------------
+# local_bbbrecordingsync against a stand-in BigBlueButton server, in both ways a
+# server says "none of these" (a hosted service seen in production leaves out the
+# <recordings> element), and while it is down. The fixed plugin reaches a site
+# the way it would in production: as the site's own, newer copy.
+track_bbb() {
+  section "BigBlueButton recordings stuck in RESET: plugin, server dialects, request load"
+  docker create --name "$P-fbbb" --network "$NET" --entrypoint php "$IMG_NEW" -S 0.0.0.0:8080 /tmp/router.php >/dev/null
+  docker cp "$FIX/fakebbb/router.php" "$P-fbbb:/tmp/router.php"
+  docker start "$P-fbbb" >/dev/null
+  bbb_mode() { docker exec "$P-fbbb" sh -c "echo $1 > /tmp/mode"; }
+  bbb_requests() { docker exec "$P-fbbb" sh -c 'grep -c "^getRecordings " /tmp/requests.log 2>/dev/null || true'; }
+  bbb_clear_log() { docker exec "$P-fbbb" sh -c ': > /tmp/requests.log'; }
+  bbb_status() { msql db10 "SELECT COUNT(*) FROM mdl_bigbluebuttonbn_recordings WHERE status = $1"; }
+  bbb_task() { mcli b1 admin/cli/scheduled_task.php --execute="$1" 2>&1; }
+  # bbb_seed COUNT AGE_DAYS TAG: COUNT recordings in RESET, created AGE_DAYS ago.
+  bbb_seed() {
+    mphp b1 > /dev/null <<PHP
+\$bbb = \$DB->get_record('bigbluebuttonbn', [], '*', IGNORE_MULTIPLE);
+for (\$i = 0; \$i < $1; \$i++) {
+    \$t = time() - $2 * DAYSECS;
+    \$DB->insert_record('bigbluebuttonbn_recordings', (object) ['courseid' => \$bbb->course,
+        'bigbluebuttonbnid' => \$bbb->id, 'groupid' => 0, 'recordingid' => sha1('$3-' . \$i) . '-' . (1700000000000 + \$i),
+        'headless' => 0, 'imported' => 0, 'status' => 4, 'importeddata' => null,
+        'timecreated' => \$t, 'timemodified' => \$t, 'usermodified' => 2]);
+}
+PHP
+  }
+  local resolver='\local_bbbrecordingsync\task\resolve_reset_recordings' pending='\mod_bigbluebuttonbn\task\check_pending_recordings'
+  local known before after out
+
+  db_up db10 mariadb
+  moodle_start b1 "$IMG_OLD" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
+  wait_start b1 300 || { bad "site did not install"; return; }
+  mphp b1 > "$LOGS/bbb-setup.txt" 2>&1 <<'PHP'
+set_config('curlsecurityblockedhosts', '');
+set_config('curlsecurityallowedport', '');
+\core\plugininfo\mod::enable_plugin('bigbluebuttonbn', 1);
+require_once($CFG->libdir . '/testing/generator/lib.php');
+$gen = new testing_data_generator();
+$course = $gen->create_course();
+$gen->get_plugin_generator('mod_bigbluebuttonbn')->create_instance(['course' => $course->id]);
+echo "instances: ", $DB->count_records('bigbluebuttonbn'), "\n";
+PHP
+  check "a course with a BigBlueButton activity, pointed at the stand-in server" 'grep -q "instances: 1" "$LOGS/bbb-setup.txt"'
+
+  # That site's state: 100 old and 2 recent recordings the server does not
+  # have, and one it has, all in RESET; the server is the hosted kind.
+  known="$(sha1sum <<<"known" | cut -c1-40)-1700000000000"
+  docker exec "$P-fbbb" sh -c "echo $known > /tmp/known"
+  bbb_seed 100 60 old; bbb_seed 2 5 new
+  mphp b1 > /dev/null <<PHP
+\$bbb = \$DB->get_record('bigbluebuttonbn', [], '*', IGNORE_MULTIPLE);
+\$t = time() - 90 * DAYSECS;
+\$DB->insert_record('bigbluebuttonbn_recordings', (object) ['courseid' => \$bbb->course, 'bigbluebuttonbnid' => \$bbb->id,
+    'groupid' => 0, 'recordingid' => '$known', 'headless' => 0, 'imported' => 0, 'status' => 4, 'importeddata' => null,
+    'timecreated' => \$t, 'timemodified' => \$t, 'usermodified' => 2]);
+PHP
+  bbb_mode hosted
+  bbb_clear_log; bbb_task "$pending" > "$LOGS/bbb-pending-before.txt"; before="$(bbb_requests)"
+  check "flood: every check_pending_recordings run asks about all 103 (5 requests)" '[ "$before" -ge 5 ] && grep -q "Found 103 recordings to query" "$LOGS/bbb-pending-before.txt"'
+  out="$(bbb_task "$resolver")"
+  check "the bundled 1.0 against the hosted server: nothing resolved, as in production" 'grep -q "102 not checked because the server did not answer" <<<"$out" && [ "$(bbb_status 4)" = 102 ]'
+
+  # The fix, as the site's own newer copy, the way it would reach a site now.
+  vol_put vb1 "$here/../../plugins/local/bbbrecordingsync" /var/www/moodle/code/public/local/bbbrecordingsync
+  mcli b1 admin/cli/upgrade.php --non-interactive > "$LOGS/bbb-plugin-upgrade.txt" 2>&1
+  check "plugin 1.1 installed over the bundled 1.0" '[ "$(msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_bbbrecordingsync\" AND name=\"version\"")" = 2026112900 ]'
+  out="$(bbb_task "$resolver")"
+  check "1.1 against the hosted server: old ones dismissed, recent ones awaiting" 'grep -q "0 found on the server (now processed), 2 back to awaiting, 100 dismissed, 0 not checked" <<<"$out" && [ "$(bbb_status 4)" = 0 ] && [ "$(bbb_status 1)" = 100 ]'
+  bbb_clear_log; bbb_task "$pending" > "$LOGS/bbb-pending-after.txt"; after="$(bbb_requests)"
+  note "getRecordings requests per check_pending_recordings run: $before before, $after after"
+  check "the flood stops: each run now asks only about the 2 recent ones (1 request)" '[ "$after" = 1 ] && grep -q "Found 2 recordings to query" "$LOGS/bbb-pending-after.txt"'
+
+  msql db10 "DELETE FROM mdl_bigbluebuttonbn_recordings"
+  bbb_seed 30 60 std; bbb_mode standard
+  out="$(bbb_task "$resolver")"
+  check "BigBlueButton's own dialect still works: 30 dismissed" 'grep -q "30 dismissed, 0 not checked" <<<"$out" && [ "$(bbb_status 4)" = 0 ]'
+
+  msql db10 "DELETE FROM mdl_bigbluebuttonbn_recordings"
+  bbb_seed 5 60 down; bbb_mode down
+  out="$(bbb_task "$resolver")"
+  check "server down: nothing changed, all 5 left for the next run" 'grep -q "0 dismissed, 5 not checked" <<<"$out" && [ "$(bbb_status 4)" = 5 ]'
+  bbb_mode standard
+
+  moodle_start b1 "$IMG_OLD" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
+  wait_start b1 300; rc=$?; check "a restart on the same image changes nothing and keeps 1.1" '[ $rc -eq 0 ] && logs b1 | grep -q "nothing to do" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php"'
+  moodle_start b1 "$IMG_NEW" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
+  wait_start b1 600; rc=$?; check "upgrading to 5.3.1 keeps the site's newer 1.1, not the bundled 1.0" '[ $rc -eq 0 ] && logs b1 | grep -q "upgraded to Moodle 5.3.1" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php" && [ "$(msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_bbbrecordingsync\" AND name=\"version\"")" = 2026112900 ]'
+}
+
+# ----------------------------------------------------------------------------
 track_office() {
   section "documents: conversion and annotation inside web requests"
   db_up db9 mariadb
@@ -628,7 +778,7 @@ PHP
 }
 
 TRACKS=("$@")
-[ "${#TRACKS[@]}" -gt 0 ] || TRACKS=(install upgrade sticky undo interrupt inputs pgsql migrate noprefix office)
+[ "${#TRACKS[@]}" -gt 0 ] || TRACKS=(install upgrade sticky undo interrupt inputs pgsql migrate noprefix leftovers bbb office)
 for t in "${TRACKS[@]}"; do
   "track_$t"
 done

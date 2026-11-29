@@ -16,6 +16,7 @@
 
 namespace local_bbbrecordingsync;
 
+use local_bbbrecordingsync\local\server_check;
 use mod_bigbluebuttonbn\local\proxy\recording_proxy;
 use mod_bigbluebuttonbn\recording;
 
@@ -27,7 +28,8 @@ use mod_bigbluebuttonbn\recording;
  * deleted, and imported copies of found ones, are queried forever. This applies the rule mod_bigbluebuttonbn
  * already uses when listing recordings:
  * only a recording the server answered for, but without it, is treated as missing; when a request fails the
- * recording is left alone (see MDL-80225).
+ * recording is left alone (see MDL-80225). "Answered" also covers servers that say "none of these" without an
+ * empty <recordings> element (see server_check).
  *
  * @package    local_bbbrecordingsync
  * @copyright  2026 The insula-moodle authors
@@ -54,7 +56,7 @@ class resolver {
         $recordingids = array_map(fn(recording $recording): string => $recording->get('recordingid'), $recordings);
         $found = recording_proxy::fetch_recordings($recordingids);
         $missing = array_values(array_diff($recordingids, array_keys($found)));
-        $unanswered = array_flip(recording_proxy::fetch_missing_recordings($missing));
+        $unanswered = array_flip(server_check::unanswered($missing));
         $cutoff = time() - recording::RECORDING_TIME_LIMIT_DAYS * DAYSECS;
 
         foreach ($recordings as $recording) {

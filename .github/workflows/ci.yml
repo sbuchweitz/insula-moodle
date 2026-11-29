@@ -22,6 +22,7 @@ jobs:
         run: |
           tests/unit/test-tree.sh
           tests/unit/test-config.sh
+          tests/unit/test-bbbrecordingsync.sh
       - name: Catalog entry
         run: |
           pip install --quiet jsonschema

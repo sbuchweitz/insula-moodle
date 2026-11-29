@@ -128,7 +128,7 @@ untouched field gets the default shown.
 built for run on with 5 PHP workers. A busier site needs more workers, and more memory
 along with them; one with 20 workers runs on 1 Gi. Installing, upgrading and moving a
 site need less than serving it. In the integration tests under a 512 Mi limit, the
-most any step used beyond page cache was 215 Mi (document conversion with cron
+most any step used beyond page cache was about 260 Mi (document conversion with cron
 running), and nothing was killed for memory.
 
 **Set by the platform and locked in Moodle's admin UI:**
@@ -164,6 +164,11 @@ fallback at every step: turn its maintenance mode off and it is back.
   - None available, and the plugin is not used: uninstall it from the old site first
     (Site administration → Plugins → Plugins overview).
   - None available, and the plugin is used: wait, or test the moved site without it.
+- **Plugins Moodle removed but the site never uninstalled.** Site administration →
+  Notifications on the old site lists them as "to be deleted" or "missing from disk".
+  Uninstall them there first. A notification output among them (Jabber, removed in
+  Moodle 4) stops Moodle half way through the upgrade, so the start-up refuses such a
+  site before changing anything and names the command that removes it.
 - **Room on the volume.** The copy needs about the size of the database, plus
   `moodledata/` without its file store, plus 1.5 GB for the code. The file store
   (`moodledata/filedir`, usually most of the data) costs nothing when it is
@@ -238,6 +243,7 @@ fallback at every step: turn its maintenance mode off and it is back.
 ```sh
 tests/unit/test-tree.sh            # code-tree logic (no docker)
 tests/unit/test-config.sh          # env validation, config rendering, config.php conversion
+tests/unit/test-bbbrecordingsync.sh  # which BigBlueButton replies count as an answer
 scripts/validate.py                # catalog entry vs. releases.json and the rules above
 scripts/build-context.sh 5.3.1 /tmp/ctx > /tmp/args          # prints MOODLE_VERSION=… MOODLE_SHA256=…
 docker build $(sed 's/^/--build-arg /' /tmp/args) -t insula-moodle:5.3.1 /tmp/ctx
@@ -262,6 +268,10 @@ are:
 - `noprefix`: a moved site with no table prefix, its file store hard-linked within one
   volume; the old site's files must stay intact while the new site adds and removes
   files
+- `leftovers`: a moved site with a dead notification output (refused before any
+  change), then a failed upgrade that succeeds on the retry and leaves maintenance mode
+- `bbb`: the bundled recording-sync plugin against a stand-in BigBlueButton server in
+  both reply dialects and while it is down, and the request load before and after
 - `office`: conversion and annotation inside web requests, and the real client IP
 
 `releases.json` records each release's tarball checksum and the commit whose

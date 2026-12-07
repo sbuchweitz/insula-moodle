@@ -23,7 +23,21 @@ net_up
 
 OLD_ID="$(image_id "$IMG_OLD")"
 NEW_ID="$(image_id "$IMG_NEW")"
-printf 'images: %s (%s)  ->  %s (%s)\nlogs: %s\n' "$IMG_OLD" "${OLD_ID:0:12}" "$IMG_NEW" "${NEW_ID:0:12}" "$LOGS"
+# Every check names the versions through these, so any pair of consecutive
+# point releases can be tested: OLD_REL/NEW_REL are the full release strings
+# ("5.3.1 (Build: 20261110)"), OLD_VER/NEW_VER their first word ("5.3.1"; a .0
+# release is "5.3"). In a grep pattern, follow a *_VER with " (" so that "5.3"
+# cannot match "5.3.1".
+OLD_REL="$(image_release "$IMG_OLD")"
+NEW_REL="$(image_release "$IMG_NEW")"
+OLD_VER="${OLD_REL%% *}"
+NEW_VER="${NEW_REL%% *}"
+if [ -z "$OLD_VER" ] || [ -z "$NEW_VER" ]; then
+  echo "cannot read the Moodle release of $IMG_OLD or $IMG_NEW" >&2
+  exit 1
+fi
+printf 'images: %s (%s, Moodle %s)  ->  %s (%s, Moodle %s)\nlogs: %s\n' \
+  "$IMG_OLD" "${OLD_ID:0:12}" "$OLD_REL" "$IMG_NEW" "${NEW_ID:0:12}" "$NEW_REL" "$LOGS"
 
 probe_install() { # probe_install NAME VOLUME FIXTURE — drop the probe plugin in and install it the way the admin UI would
   vol_put "$2" "$FIX/$3" /var/www/moodle/code/public/local/insulaprobe
@@ -37,7 +51,7 @@ track_install() {
   moodle_start m1 "$IMG_OLD" v1 db1
   wait_start m1 300; rc=$?; check "fresh install starts" '[ $rc -eq 0 ]'
   mem_note m1 "fresh install"
-  check "lifecycle installed a new site" 'logs m1 | grep -q "installed Moodle 5.3"'
+  check "lifecycle installed a new site" 'logs m1 | grep -q "installed Moodle $OLD_VER ("'
   check "login page answers 200" '[ "$(mcurl m1 -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ]'
   check "admin can log in with MOODLE_ADMIN_PASSWORD" 'login m1 admin "$ADMIN_PASS"'
   check "all of Moodle's status checks pass (incl. the router)" 'checks_ok m1'
@@ -127,7 +141,7 @@ track_upgrade() {
   section "upgrade: point release, refusal before any change, downgrade"
   db_up db2 mariadb
   moodle_start m2 "$IMG_OLD" v2 db2
-  wait_start m2 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start m2 300 || { bad "$OLD_VER site did not install"; return; }
   probe_install m2 v2 insulaprobe-v1
   msql db2 "INSERT INTO mdl_local_insulaprobe (note) VALUES ('kept across upgrade')"
   vol_put v2 "$FIX/insulabad" /var/www/moodle/code/public/local/insulabad
@@ -137,7 +151,7 @@ track_upgrade() {
   fp0="$(fingerprint db2)"
   moodle_start m2 "$IMG_NEW" v2 db2
   wait_start m2 300; rc=$?; check "upgrade blocked by a missing plugin dependency: start fails" '[ $rc -eq 1 ] && [ "$(exit_code m2)" != 0 ]'
-  check "says Moodle refused before changing anything" 'logs m2 | grep -q "refused the upgrade to 5.3.1.*before changing anything"'
+  check "says Moodle refused before changing anything" 'logs m2 | grep -q "refused the upgrade to $NEW_VER (.*before changing anything"'
   check "names the plugin problem" 'logs m2 | grep -qiE "insulabad|doesnotexist|plugin"'
   fp1="$(fingerprint db2)"
   check "database untouched (fingerprint equal)" '[ "$fp0" = "$fp1" ]'
@@ -154,11 +168,11 @@ track_upgrade() {
   moodle_start m2 "$IMG_NEW" v2 db2
   catch_maint_page m2 "$LOGS/maint-upgrade.txt" 300; rc=$?
   check "during the upgrade visitors get the maintenance page (503, Retry-After)" '[ $rc -eq 0 ] && grep -qi "^Retry-After: 30" "$LOGS/maint-upgrade.txt"'
-  check "it names the current step and no version" 'grep -qE "Backing up the database|Preparing the new version|Updating the database" "$LOGS/maint-upgrade.txt" && ! grep -qE "5\.3|Moodle [0-9]" "$LOGS/maint-upgrade.txt"'
-  wait_start m2 600; rc=$?; check "upgrade 5.3.0 -> 5.3.1 succeeds" '[ $rc -eq 0 ] && logs m2 | grep -q "upgraded to Moodle 5.3.1"'
-  mem_note m2 "point upgrade 5.3.0 -> 5.3.1"
+  check "it names the current step and no version" 'grep -qE "Backing up the database|Preparing the new version|Updating the database" "$LOGS/maint-upgrade.txt" && ! grep -qE "Moodle [0-9]" "$LOGS/maint-upgrade.txt" && ! grep -qF -e "$OLD_VER" -e "$NEW_VER" "$LOGS/maint-upgrade.txt"'
+  wait_start m2 600; rc=$?; check "upgrade $OLD_VER -> $NEW_VER succeeds" '[ $rc -eq 0 ] && logs m2 | grep -q "upgraded to Moodle $NEW_VER ("'
+  mem_note m2 "point upgrade $OLD_VER -> $NEW_VER"
   check "after the upgrade Apache has the port: Moodle answers, not the page" '[ "$(mcurl m2 -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ]'
-  check "database is on 5.3.1" 'db_release db2 | grep -q "^5.3.1 "'
+  check "database is on $NEW_VER" '[ "$(db_release db2)" = "$NEW_REL" ]'
   check "code on the volume is the new image's" '[ "$(code_id v2)" = "$NEW_ID" ]'
   check "add-on plugin kept in the new tree" 'vol_sh v2 "[ -f /var/www/moodle/code/public/local/insulaprobe/version.php ]"'
   check "add-on plugin data intact" '[ "$(msql db2 "SELECT note FROM mdl_local_insulaprobe")" = "kept across upgrade" ]'
@@ -174,7 +188,7 @@ track_upgrade() {
   fp0="$(fingerprint db2)"
   moodle_start m2 "$IMG_OLD" v2 db2
   wait_start m2 120; rc=$?; check "older image on an upgraded site refuses to start" '[ $rc -eq 1 ]'
-  check "says why (downgrade) and how to go back" 'logs m2 | grep -q "older than the site.s Moodle 5.3.1" && logs m2 | grep -q "RESTORE-PREVIOUS"'
+  check "says why (downgrade) and how to go back" 'logs m2 | grep -q "older than the site.s Moodle $NEW_VER (" && logs m2 | grep -q "RESTORE-PREVIOUS"'
   check "downgrade attempt changed nothing" '[ "$(fingerprint db2)" = "$fp0" ] && [ "$(code_id v2)" = "$NEW_ID" ]'
 }
 
@@ -184,7 +198,7 @@ track_sticky() {
   section "sticky failure after the database changed, then retry"
   db_up db3 mariadb
   moodle_start m3 "$IMG_OLD" v3 db3
-  wait_start m3 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start m3 300 || { bad "$OLD_VER site did not install"; return; }
   probe_install m3 v3 insulaprobe-v1
   vol_put v3 "$FIX/insulaprobe-v2-throws" /var/www/moodle/code/public/local/insulaprobe
   docker stop "$P-m3" >/dev/null
@@ -200,10 +214,10 @@ track_sticky() {
   vol_put v3 "$FIX/insulaprobe-v2-good" /var/www/moodle/code/public/local/insulaprobe
   vol_sh v3 'rm -f /var/www/moodle/backups/UPGRADE-FAILED.txt'
   moodle_start m3 "$IMG_NEW" v3 db3
-  wait_start m3 600; rc=$?; check "RETRY: after fixing the cause and deleting the marker, the upgrade completes" '[ $rc -eq 0 ] && logs m3 | grep -q "retrying the failed upgrade" && logs m3 | grep -q "upgraded to Moodle 5.3.1"'
+  wait_start m3 600; rc=$?; check "RETRY: after fixing the cause and deleting the marker, the upgrade completes" '[ $rc -eq 0 ] && logs m3 | grep -q "retrying the failed upgrade" && logs m3 | grep -q "upgraded to Moodle $NEW_VER ("'
   check "retry leaves no incomplete record behind" 'vol_sh v3 "[ ! -e /var/www/moodle/backups/upgrade-incomplete.txt ]"'
   check "no upgrade left pending after the retry (cron can run)" 'mcli m3 admin/cli/upgrade.php --is-pending >/dev/null 2>&1'
-  check "core on 5.3.1 and the plugin on its new version" 'db_release db3 | grep -q "^5.3.1 " && [ "$(msql db3 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_insulaprobe\" AND name=\"version\"")" = 2026020100 ]'
+  check "core on $NEW_VER and the plugin on its new version" '[ "$(db_release db3)" = "$NEW_REL" ] && [ "$(msql db3 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_insulaprobe\" AND name=\"version\"")" = 2026020100 ]'
   check "admin logs in after the retried upgrade" 'login m3 admin "$ADMIN_PASS"'
 }
 
@@ -213,7 +227,7 @@ track_undo() {
   section "sticky failure, then undo with RESTORE-PREVIOUS"
   db_up db4 mariadb
   moodle_start m4 "$IMG_OLD" v4 db4
-  wait_start m4 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start m4 300 || { bad "$OLD_VER site did not install"; return; }
   probe_install m4 v4 insulaprobe-v1
   msql db4 "INSERT INTO mdl_local_insulaprobe (note) VALUES ('back in time')"
   local fp_before broken="$P-broken:latest"
@@ -240,7 +254,7 @@ DOCKERFILE
   moodle_start m4 "$IMG_OLD" v4 db4
   wait_start m4 300; rc=$?; check "RESTORE-PREVIOUS on the old image: site starts" '[ $rc -eq 0 ]'
   check "logs the restore" 'logs m4 | grep -q "RESTORE-PREVIOUS: done"'
-  check "database back on 5.3.0" 'db_release db4 | grep -qE "^5\.3 "'
+  check "database back on $OLD_VER" '[ "$(db_release db4)" = "$OLD_REL" ]'
   check "plugin back on v1 in the database and in the code" '[ "$(msql db4 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_insulaprobe\" AND name=\"version\"")" = 2026010100 ] && vol_sh v4 "grep -q 2026010100 /var/www/moodle/code/public/local/insulaprobe/version.php"'
   check "nothing left pending after the restore" 'mcli m4 admin/cli/upgrade.php --is-pending >/dev/null 2>&1'
   check "plugin data restored" '[ "$(msql db4 "SELECT note FROM mdl_local_insulaprobe")" = "back in time" ]'
@@ -258,7 +272,7 @@ track_interrupt() {
   section "interrupted upgrades (pod killed)"
   db_up db5 mariadb
   moodle_start m5 "$IMG_OLD" v5 db5
-  wait_start m5 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start m5 300 || { bad "$OLD_VER site did not install"; return; }
   docker stop "$P-m5" >/dev/null
 
   # Killed while the new tree is being assembled.
@@ -269,7 +283,7 @@ track_interrupt() {
   docker kill "$P-m5" >/dev/null
   check "killed while assembling the tree: no half tree became code/" '[ "$(code_id v5)" = "$OLD_ID" ]'
   moodle_start m5 "$IMG_NEW" v5 db5
-  wait_start m5 600; rc=$?; check "next start cleans up and completes the upgrade" '[ $rc -eq 0 ] && logs m5 | grep -q "upgraded to Moodle 5.3.1"'
+  wait_start m5 600; rc=$?; check "next start cleans up and completes the upgrade" '[ $rc -eq 0 ] && logs m5 | grep -q "upgraded to Moodle $NEW_VER ("'
 
   # A fresh install killed half way leaves a partial site; it must never be
   # mistaken for an installed one.
@@ -298,20 +312,20 @@ track_interrupt() {
   section "interrupted upgrade.php, database unchanged / changed"
   db_up db6 mariadb
   moodle_start m6 "$IMG_OLD" v6 db6
-  wait_start m6 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start m6 300 || { bad "$OLD_VER site did not install"; return; }
   docker stop "$P-m6" >/dev/null
   local fp
   fp="$(fingerprint db6)"
   vol_sh v6 "cd /var/www/moodle && mkdir -p backups && mv code backups/code-previous && cp -R /usr/src/moodle code \
-    && printf 'from_release=5.3\nto_release=5.3.1\nfingerprint=$fp\ndump=\n' > backups/upgrade-in-progress.txt"
+    && printf 'from_release=$OLD_REL\nto_release=$NEW_REL\nfingerprint=$fp\ndump=\n' > backups/upgrade-in-progress.txt"
   moodle_start m6 "$IMG_NEW" v6 db6
-  wait_start m6 600; rc=$?; check "unchanged database: previous code put back and the upgrade runs again" '[ $rc -eq 0 ] && logs m6 | grep -q "interrupted before it changed the database" && logs m6 | grep -q "upgraded to Moodle 5.3.1"'
+  wait_start m6 600; rc=$?; check "unchanged database: previous code put back and the upgrade runs again" '[ $rc -eq 0 ] && logs m6 | grep -q "interrupted before it changed the database" && logs m6 | grep -q "upgraded to Moodle $NEW_VER ("'
 
   db_up db7 mariadb
   moodle_start m7 "$IMG_OLD" v7 db7
-  wait_start m7 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start m7 300 || { bad "$OLD_VER site did not install"; return; }
   docker stop "$P-m7" >/dev/null
-  vol_sh v7 "cd /var/www/moodle && mkdir -p backups && printf 'from_release=5.3\nto_release=5.3.1\nfingerprint=not-what-the-db-is-now\ndump=\n' > backups/upgrade-in-progress.txt"
+  vol_sh v7 "cd /var/www/moodle && mkdir -p backups && printf 'from_release=$OLD_REL\nto_release=$NEW_REL\nfingerprint=not-what-the-db-is-now\ndump=\n' > backups/upgrade-in-progress.txt"
   moodle_start m7 "$IMG_NEW" v7 db7
   wait_start m7 120; rc=$?; check "changed database: refuses and writes UPGRADE-FAILED.txt" '[ $rc -eq 1 ] && logs m7 | grep -q "interrupted after it changed the database" && vol_sh v7 "[ -f /var/www/moodle/backups/UPGRADE-FAILED.txt ]"'
 }
@@ -376,7 +390,7 @@ track_pgsql() {
   section "PostgreSQL: install, point upgrade, undo"
   db_up pg1 pgsql
   moodle_start p1 "$IMG_OLD" vp1 pg1 -e DB_TYPE=pgsql
-  wait_start p1 300; rc=$?; check "fresh install on PostgreSQL" '[ $rc -eq 0 ] && pg_release pg1 | grep -qE "^5\.3 "'
+  wait_start p1 300; rc=$?; check "fresh install on PostgreSQL" '[ $rc -eq 0 ] && [ "$(pg_release pg1)" = "$OLD_REL" ]'
   check "admin logs in" 'login p1 admin "$ADMIN_PASS"'
   probe_install p1 vp1 insulaprobe-v1
   psql_ pg1 "INSERT INTO mdl_local_insulaprobe (note) VALUES ('pg row')" >/dev/null
@@ -384,12 +398,12 @@ track_pgsql() {
   local fp
   fp="$(fingerprint pg1 mdl_ pgsql)"
   moodle_start p1 "$IMG_NEW" vp1 pg1 -e DB_TYPE=pgsql
-  wait_start p1 600; rc=$?; check "point upgrade on PostgreSQL (dump with pg_dump against the server)" '[ $rc -eq 0 ] && pg_release pg1 | grep -q "^5.3.1 "'
+  wait_start p1 600; rc=$?; check "point upgrade on PostgreSQL (dump with pg_dump against the server)" '[ $rc -eq 0 ] && [ "$(pg_release pg1)" = "$NEW_REL" ]'
   check "dump is a valid gzip with the probe table" 'vol_sh vp1 "gzip -dc /var/www/moodle/backups/db-before-*.sql.gz | grep -q mdl_local_insulaprobe"'
   docker stop "$P-p1" >/dev/null
   vol_sh vp1 ': > /var/www/moodle/backups/RESTORE-PREVIOUS'
   moodle_start p1 "$IMG_OLD" vp1 pg1 -e DB_TYPE=pgsql
-  wait_start p1 300; rc=$?; check "RESTORE-PREVIOUS on PostgreSQL: back on 5.3.0" '[ $rc -eq 0 ] && pg_release pg1 | grep -qE "^5\.3 "'
+  wait_start p1 300; rc=$?; check "RESTORE-PREVIOUS on PostgreSQL: back on $OLD_VER" '[ $rc -eq 0 ] && [ "$(pg_release pg1)" = "$OLD_REL" ]'
   check "PostgreSQL database exactly as before (fingerprint)" '[ "$(fingerprint pg1 mdl_ pgsql)" = "$fp" ]'
   check "probe row restored" '[ "$(psql_ pg1 "SELECT note FROM mdl_local_insulaprobe")" = "pg row" ]'
 }
@@ -449,9 +463,9 @@ PHP
   check "... and installs nothing" '[ "$(msql mdb "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"moodle53\" AND table_name LIKE \"mdl%\"")" = 0 ]'
 
   moodle_start mig "$IMG_NEW" vmig mdb -e DB_NAME=moodle53 -e DB_PREFIX=m_
-  wait_start mig 900; rc=$?; check "5.0 site adopted and upgraded to 5.3.1" '[ $rc -eq 0 ] && logs mig | grep -q "upgraded to Moodle 5.3.1"'
-  mem_note mig "move 5.0.2 -> 5.3.1"
-  check "database on 5.3.1" '[ "$(msql mdb "SELECT value FROM m_config WHERE name=\"release\"" moodle53 | cut -d" " -f1)" = 5.3.1 ]'
+  wait_start mig 900; rc=$?; check "5.0 site adopted and upgraded to $NEW_VER" '[ $rc -eq 0 ] && logs mig | grep -q "upgraded to Moodle $NEW_VER ("'
+  mem_note mig "move 5.0.2 -> $NEW_VER"
+  check "database on $NEW_VER" '[ "$(msql mdb "SELECT value FROM m_config WHERE name=\"release\"" moodle53)" = "$NEW_REL" ]'
   check "add-on plugin relocated to public/local/" 'vol_sh vmig "[ -f /var/www/moodle/code/public/local/insulaprobe/version.php ] && [ ! -e /var/www/moodle/code/local/insulaprobe ]"'
   check "add-on plugin data intact" '[ "$(msql mdb "SELECT note FROM m_local_insulaprobe" moodle53)" = "migrated row" ]'
   check "bundled BBB plugin now comes from the image" '[ "$(code_id vmig)" = "$NEW_ID" ] && vol_sh vmig "[ -f /var/www/moodle/code/public/local/bbbrecordingsync/version.php ]"'
@@ -543,9 +557,9 @@ track_noprefix() {
   check "nothing changed, nothing installed" '[ "$(fingerprint npdb "")" = "$fp0" ] && [ "$(msql npdb "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=\"moodle\" AND table_name LIKE \"mdl%\"")" = 0 ]'
 
   moodle_start np "$IMG_NEW" tenant:new npdb -e DB_PREFIX=-
-  wait_start np 900; rc=$?; check "DB_PREFIX=-: adopted and upgraded to 5.3.1" '[ $rc -eq 0 ] && logs np | grep -q "upgraded to Moodle 5.3.1" && logs np | grep -q "no table prefix"'
-  mem_note np "move 5.0.2 -> 5.3.1, no prefix, hard links"
-  check "database on 5.3.1, still without a prefix" '[ "$(msql npdb "SELECT value FROM config WHERE name=\"release\"" | cut -d" " -f1)" = 5.3.1 ]'
+  wait_start np 900; rc=$?; check "DB_PREFIX=-: adopted and upgraded to $NEW_VER" '[ $rc -eq 0 ] && logs np | grep -q "upgraded to Moodle $NEW_VER (" && logs np | grep -q "no table prefix"'
+  mem_note np "move 5.0.2 -> $NEW_VER, no prefix, hard links"
+  check "database on $NEW_VER, still without a prefix" '[ "$(msql npdb "SELECT value FROM config WHERE name=\"release\"")" = "$NEW_REL" ]'
   check "the pre-upgrade dump holds every table of the site" 'tenant_sh "zcat $t/new/backups/db-before-*.sql.gz | grep -c \"^CREATE TABLE\"" | grep -qx "$tables_old"'
   check "the old admin password works on the moved site" 'login np admin "0ld!admin"'
   check "status checks OK on the moved site" 'checks_ok np'
@@ -637,7 +651,7 @@ track_leftovers() {
   vol_put vl "$FIX/insulaprobe-v2-good" /var/www/moodle/code/public/local/insulaprobe
   vol_sh vl 'rm -f /var/www/moodle/backups/UPGRADE-FAILED.txt'
   moodle_start lft "$IMG_NEW" vl ldb -e DB_PREFIX=m_
-  wait_start lft 900; rc=$?; check "RETRY of the moved site completes" '[ $rc -eq 0 ] && logs lft | grep -q "upgraded to Moodle 5.3.1 (Build: [0-9]*) (retry)"'
+  wait_start lft 900; rc=$?; check "RETRY of the moved site completes" '[ $rc -eq 0 ] && logs lft | grep -q "upgraded to Moodle $NEW_VER (Build: [0-9]*) (retry)"'
   check "and turns off the maintenance mode copied from the old site" 'logs lft | grep -q "arrived in CLI maintenance mode" && vol_sh vl "[ ! -e /var/www/moodle/moodledata/climaintenance.html ]" && [ "$(mcurl lft -o /dev/null -w "%{http_code}" "$WWWROOT/login/index.php")" = 200 ]'
   check "the old admin password works, cron runs (status checks OK)" 'login lft admin "0ld!admin" && checks_ok lft'
 }
@@ -652,7 +666,7 @@ track_collation() {
   colls() { msql cdb "SELECT GROUP_CONCAT(DISTINCT table_collation ORDER BY table_collation) FROM information_schema.tables WHERE table_schema='moodle' AND table_name LIKE 'mdl%'"; }
   db_up cdb mariadb
   moodle_start c1 "$IMG_OLD" vc cdb -e DB_COLLATION=utf8mb4_general_ci
-  wait_start c1 300 || { bad "5.3.0 site did not install"; return; }
+  wait_start c1 300 || { bad "$OLD_VER site did not install"; return; }
   check "a site installed with DB_COLLATION=utf8mb4_general_ci has every table in it" '[ "$(colls)" = utf8mb4_general_ci ]'
   docker stop "$P-c1" >/dev/null
 
@@ -663,7 +677,7 @@ track_collation() {
   check "nothing changed: database, code, no dump taken" '[ "$(fingerprint cdb)" = "$fp0" ] && [ "$(code_id vc)" = "$OLD_ID" ] && ! vol_sh vc "ls /var/www/moodle/backups/db-before-*.sql.gz" >/dev/null 2>&1'
 
   moodle_start c1 "$IMG_NEW" vc cdb -e DB_COLLATION=utf8mb4_general_ci
-  wait_start c1 600; rc=$?; check "with DB_COLLATION=utf8mb4_general_ci: upgraded to 5.3.1, no warning" '[ $rc -eq 0 ] && logs c1 | grep -q "upgraded to Moodle 5.3.1" && ! logs c1 | grep -q "use another collation"'
+  wait_start c1 600; rc=$?; check "with DB_COLLATION=utf8mb4_general_ci: upgraded to $NEW_VER, no warning" '[ $rc -eq 0 ] && logs c1 | grep -q "upgraded to Moodle $NEW_VER (" && ! logs c1 | grep -q "use another collation"'
   probe_install c1 vc insulaprobe-v1
   check "a table created afterwards (an add-on's) gets utf8mb4_general_ci too" '[ "$(msql cdb "SELECT table_collation FROM information_schema.tables WHERE table_schema=\"moodle\" AND table_name=\"mdl_local_insulaprobe\"")" = utf8mb4_general_ci ] && [ "$(colls)" = utf8mb4_general_ci ]'
   check "status checks OK" 'checks_ok c1'
@@ -773,7 +787,7 @@ PHP
   moodle_start b1 "$IMG_OLD" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
   wait_start b1 300; rc=$?; check "a restart on the same image changes nothing and keeps 1.1" '[ $rc -eq 0 ] && logs b1 | grep -q "nothing to do" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php"'
   moodle_start b1 "$IMG_NEW" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
-  wait_start b1 600; rc=$?; check "upgrading to 5.3.1 keeps the site's newer 1.1, not the bundled 1.0" '[ $rc -eq 0 ] && logs b1 | grep -q "upgraded to Moodle 5.3.1" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php" && [ "$(msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_bbbrecordingsync\" AND name=\"version\"")" = 2026112900 ]'
+  wait_start b1 600; rc=$?; check "upgrading to $NEW_VER keeps the site's newer 1.1, not the bundled 1.0" '[ $rc -eq 0 ] && logs b1 | grep -q "upgraded to Moodle $NEW_VER (" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php" && [ "$(msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_bbbrecordingsync\" AND name=\"version\"")" = 2026112900 ]'
 }
 
 # ----------------------------------------------------------------------------

@@ -255,3 +255,12 @@ db_release() { msql "$1" "SELECT value FROM ${2:-mdl_}config WHERE name='release
 pg_release() { psql_ "$1" "SELECT value FROM ${2:-mdl_}config WHERE name='release'"; }
 code_id() { vol_sh "$1" 'cat /var/www/moodle/code/.insula-code-id 2>/dev/null'; }
 image_id() { docker run --rm --entrypoint cat "$1" /usr/src/moodle/.insula-code-id; }
+# The Moodle release string of an image's code, exactly as the lifecycle logs it
+# and Moodle stores it in config "release": "5.3.1 (Build: 20261110)". A .0
+# release has no patch number ("5.3 (Build: …)"). Same lookup as the
+# lifecycle's tree_release: public/version.php first, then version.php.
+image_release() {
+  docker run --rm --entrypoint sh "$1" -c \
+    'cat /usr/src/moodle/public/version.php 2>/dev/null || cat /usr/src/moodle/version.php' |
+    sed -n "s/^[[:space:]]*\$release[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" | head -n 1
+}

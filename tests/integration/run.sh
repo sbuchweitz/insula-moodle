@@ -702,8 +702,10 @@ track_collation() {
 # ----------------------------------------------------------------------------
 # local_bbbrecordingsync against a stand-in BigBlueButton server, in both ways a
 # server says "none of these" (a hosted service seen in production leaves out the
-# <recordings> element), and while it is down. The fixed plugin reaches a site
-# the way it would in production: as the site's own, newer copy.
+# <recordings> element), and while it is down. The problem is shown with plugin
+# 1.0 (a fixture, whatever the images bundle); the current plugin then reaches the
+# site the way a fix reached production before an image bundled it: as the site's
+# own copy, newer than anything either image bundles, which an upgrade must keep.
 track_bbb() {
   section "BigBlueButton recordings stuck in RESET: plugin, server dialects, request load"
   docker create --name "$P-fbbb" --network "$NET" --entrypoint php "$IMG_NEW" -S 0.0.0.0:8080 /tmp/router.php >/dev/null
@@ -714,6 +716,7 @@ track_bbb() {
   bbb_clear_log() { docker exec "$P-fbbb" sh -c ': > /tmp/requests.log'; }
   bbb_status() { msql db10 "SELECT COUNT(*) FROM mdl_bigbluebuttonbn_recordings WHERE status = $1"; }
   bbb_task() { mcli b1 admin/cli/scheduled_task.php --execute="$1" 2>&1; }
+  bbb_version() { msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin='local_bbbrecordingsync' AND name='version'"; }
   # bbb_seed COUNT AGE_DAYS TAG: COUNT recordings in RESET, created AGE_DAYS ago.
   bbb_seed() {
     mphp b1 > /dev/null <<PHP
@@ -728,7 +731,7 @@ for (\$i = 0; \$i < $1; \$i++) {
 PHP
   }
   local resolver='\local_bbbrecordingsync\task\resolve_reset_recordings' pending='\mod_bigbluebuttonbn\task\check_pending_recordings'
-  local known before after out
+  local known before after out v10 vold vnew vcur vsite
 
   db_up db10 mariadb
   moodle_start b1 "$IMG_OLD" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
@@ -744,6 +747,15 @@ $gen->get_plugin_generator('mod_bigbluebuttonbn')->create_instance(['course' => 
 echo "instances: ", $DB->count_records('bigbluebuttonbn'), "\n";
 PHP
   check "a course with a BigBlueButton activity, pointed at the stand-in server" 'grep -q "instances: 1" "$LOGS/bbb-setup.txt"'
+
+  # Production ran plugin 1.0 when the problem showed. Images up to 5.3.1 bundle
+  # it, later ones the fix, so put 1.0 in whatever this image bundles, the way
+  # an administrator would: uninstall the plugin, drop 1.0 in, upgrade.
+  v10="$(php_plugin_version < "$FIX/bbbrecordingsync-1.0/version.php")"
+  mcli b1 admin/cli/uninstall_plugins.php --plugins=local_bbbrecordingsync --run > "$LOGS/bbb-uninstall.txt" 2>&1
+  vol_put vb1 "$FIX/bbbrecordingsync-1.0" /var/www/moodle/code/public/local/bbbrecordingsync
+  mcli b1 admin/cli/upgrade.php --non-interactive > "$LOGS/bbb-install-1.0.txt" 2>&1
+  check "the site runs plugin 1.0, the version production had" '[ -n "$v10" ] && [ "$(bbb_version)" = "$v10" ]'
 
   # That site's state: 100 old and 2 recent recordings the server does not
   # have, and one it has, all in RESET; the server is the hosted kind.
@@ -761,14 +773,23 @@ PHP
   bbb_clear_log; bbb_task "$pending" > "$LOGS/bbb-pending-before.txt"; before="$(bbb_requests)"
   check "flood: every check_pending_recordings run asks about all 103 (5 requests)" '[ "$before" -ge 5 ] && grep -q "Found 103 recordings to query" "$LOGS/bbb-pending-before.txt"'
   out="$(bbb_task "$resolver")"
-  check "the bundled 1.0 against the hosted server: nothing resolved, as in production" 'grep -q "102 not checked because the server did not answer" <<<"$out" && [ "$(bbb_status 4)" = 102 ]'
+  check "plugin 1.0 against the hosted server: nothing resolved, as in production" 'grep -q "102 not checked because the server did not answer" <<<"$out" && [ "$(bbb_status 4)" = 102 ]'
 
-  # The fix, as the site's own newer copy, the way it would reach a site now.
-  vol_put vb1 "$here/../../plugins/local/bbbrecordingsync" /var/www/moodle/code/public/local/bbbrecordingsync
+  # The current plugin as the site's own copy. Its version is set above what
+  # either image bundles, so the upgrade at the end has to keep it.
+  vold="$(image_plugin_version "$IMG_OLD" local/bbbrecordingsync)"
+  vnew="$(image_plugin_version "$IMG_NEW" local/bbbrecordingsync)"
+  vcur="$(php_plugin_version < "$here/../../plugins/local/bbbrecordingsync/version.php")"
+  vsite=$(( $(printf '%s\n' "$vcur" "${vold:-0}" "${vnew:-0}" | sort -n | tail -n 1) + 1 ))
+  note "local_bbbrecordingsync: ${vold:-none} in the old image, ${vnew:-none} in the new one, $vcur in plugins/, $vsite as the site's copy"
+  rm -rf "$LOGS/bbb-site-copy"
+  cp -a "$here/../../plugins/local/bbbrecordingsync" "$LOGS/bbb-site-copy"
+  sed -i "s/^\([[:space:]]*\$plugin->version[[:space:]]*=[[:space:]]*\)[0-9][0-9]*/\1$vsite/" "$LOGS/bbb-site-copy/version.php"
+  vol_put vb1 "$LOGS/bbb-site-copy" /var/www/moodle/code/public/local/bbbrecordingsync
   mcli b1 admin/cli/upgrade.php --non-interactive > "$LOGS/bbb-plugin-upgrade.txt" 2>&1
-  check "plugin 1.1 installed over the bundled 1.0" '[ "$(msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_bbbrecordingsync\" AND name=\"version\"")" = 2026112900 ]'
+  check "the current plugin installed over 1.0, as the site's own copy" '[ "$(bbb_version)" = "$vsite" ]'
   out="$(bbb_task "$resolver")"
-  check "1.1 against the hosted server: old ones dismissed, recent ones awaiting" 'grep -q "0 found on the server (now processed), 2 back to awaiting, 100 dismissed, 0 not checked" <<<"$out" && [ "$(bbb_status 4)" = 0 ] && [ "$(bbb_status 1)" = 100 ]'
+  check "the current plugin against the hosted server: old ones dismissed, recent ones awaiting" 'grep -q "0 found on the server (now processed), 2 back to awaiting, 100 dismissed, 0 not checked" <<<"$out" && [ "$(bbb_status 4)" = 0 ] && [ "$(bbb_status 1)" = 100 ]'
   bbb_clear_log; bbb_task "$pending" > "$LOGS/bbb-pending-after.txt"; after="$(bbb_requests)"
   note "getRecordings requests per check_pending_recordings run: $before before, $after after"
   check "the flood stops: each run now asks only about the 2 recent ones (1 request)" '[ "$after" = 1 ] && grep -q "Found 2 recordings to query" "$LOGS/bbb-pending-after.txt"'
@@ -785,9 +806,9 @@ PHP
   bbb_mode standard
 
   moodle_start b1 "$IMG_OLD" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
-  wait_start b1 300; rc=$?; check "a restart on the same image changes nothing and keeps 1.1" '[ $rc -eq 0 ] && logs b1 | grep -q "nothing to do" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php"'
+  wait_start b1 300; rc=$?; check "a restart on the same image changes nothing and keeps the site's copy" '[ $rc -eq 0 ] && logs b1 | grep -q "nothing to do" && vol_sh vb1 "grep -q $vsite /var/www/moodle/code/public/local/bbbrecordingsync/version.php"'
   moodle_start b1 "$IMG_NEW" vb1 db10 -e "MOODLE_BBB_SERVER_URL=http://$P-fbbb:8080/bigbluebutton/" -e MOODLE_BBB_SHARED_SECRET=s3cret
-  wait_start b1 600; rc=$?; check "upgrading to $NEW_VER keeps the site's newer 1.1, not the bundled 1.0" '[ $rc -eq 0 ] && logs b1 | grep -q "upgraded to Moodle $NEW_VER (" && vol_sh vb1 "grep -q 2026112900 /var/www/moodle/code/public/local/bbbrecordingsync/version.php" && [ "$(msql db10 "SELECT value FROM mdl_config_plugins WHERE plugin=\"local_bbbrecordingsync\" AND name=\"version\"")" = 2026112900 ]'
+  wait_start b1 600; rc=$?; check "upgrading to $NEW_VER keeps the site's newer copy, not the image's" '[ $rc -eq 0 ] && logs b1 | grep -q "upgraded to Moodle $NEW_VER (" && logs b1 | grep -q "kept the site.s own copy of .*local/bbbrecordingsync" && vol_sh vb1 "grep -q $vsite /var/www/moodle/code/public/local/bbbrecordingsync/version.php" && [ "$(bbb_version)" = "$vsite" ]'
 }
 
 # ----------------------------------------------------------------------------

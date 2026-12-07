@@ -99,6 +99,12 @@ jobs:
           while IFS= read -r a; do args+=(--build-arg "$a"); done < "$RUNNER_TEMP/args"
           docker build --pull "${args[@]}" -t "local/insula-moodle:${{ matrix.version }}" "$RUNNER_TEMP/ctx"
           docker run --rm --entrypoint cat "local/insula-moodle:${{ matrix.version }}" /usr/src/moodle/.insula-code-id
+      # A new point release ships plugins/ as it is now (the BigBlueButton
+      # recordings fix, for one). Rebuilds of an existing tag keep its pinned
+      # plugins_ref and are not checked.
+      - name: A new release bundles the plugins as they are now
+        if: matrix.version == needs.plan.outputs.new
+        run: scripts/check-bundled-plugins.sh "local/insula-moodle:${{ matrix.version }}"
       - name: Office toolchain works
         run: scripts/check-office-tools.sh "local/insula-moodle:${{ matrix.version }}"
       - name: Installs a site and passes Moodle's checks

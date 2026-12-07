@@ -12,6 +12,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # check-plugin-history.py reads plugins/ at the commit each release pins.
+          fetch-depth: 0
       - name: shellcheck
         run: |
           shellcheck -x -S warning rootfs/usr/local/bin/moodle-lifecycle rootfs/usr/local/lib/insula-moodle/*.sh \
@@ -23,6 +26,9 @@ jobs:
           tests/unit/test-tree.sh
           tests/unit/test-config.sh
           tests/unit/test-bbbrecordingsync.sh
+          tests/unit/test-plugin-history.sh
+      - name: No release bundles an older plugin than an earlier one
+        run: scripts/check-plugin-history.py
       - name: Catalog entry
         run: |
           pip install --quiet jsonschema

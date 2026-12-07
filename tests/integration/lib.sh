@@ -255,6 +255,14 @@ db_release() { msql "$1" "SELECT value FROM ${2:-mdl_}config WHERE name='release
 pg_release() { psql_ "$1" "SELECT value FROM ${2:-mdl_}config WHERE name='release'"; }
 code_id() { vol_sh "$1" 'cat /var/www/moodle/code/.insula-code-id 2>/dev/null'; }
 image_id() { docker run --rm --entrypoint cat "$1" /usr/src/moodle/.insula-code-id; }
+# The $plugin->version of a plugin's version.php, read on stdin.
+php_plugin_version() { sed -n 's/^[[:space:]]*\$plugin->version[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -n 1; }
+# image_plugin_version IMAGE DIR — the version of a plugin the image bundles
+# (DIR like local/bbbrecordingsync), empty if it bundles none.
+image_plugin_version() {
+  docker run --rm --entrypoint sh "$1" -c "cat '/usr/src/moodle/public/$2/version.php' 2>/dev/null" | php_plugin_version
+}
+
 # The Moodle release string of an image's code, exactly as the lifecycle logs it
 # and Moodle stores it in config "release": "5.3.1 (Build: 20261110)". A .0
 # release has no patch number ("5.3 (Build: …)"). Same lookup as the

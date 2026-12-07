@@ -252,11 +252,14 @@ fallback at every step: turn its maintenance mode off and it is back.
 tests/unit/test-tree.sh            # code-tree logic (no docker)
 tests/unit/test-config.sh          # env validation, config rendering, config.php conversion
 tests/unit/test-bbbrecordingsync.sh  # which BigBlueButton replies count as an answer
+tests/unit/test-plugin-history.sh  # the plugin-history check below
 scripts/validate.py                # catalog entry vs. releases.json and the rules above
+scripts/check-plugin-history.py    # no release bundles an older plugin than an earlier one
+scripts/check-bundled-plugins.sh <image>  # the image bundles plugins/ as on this checkout
 scripts/build-context.sh 5.3.1 /tmp/ctx > /tmp/args          # prints MOODLE_VERSION=… MOODLE_SHA256=…
 docker build $(sed 's/^/--build-arg /' /tmp/args) -t insula-moodle:5.3.1 /tmp/ctx
 scripts/check-office-tools.sh <image>
-IMG_OLD=<5.3.0 image> IMG_NEW=<5.3.1 image> tests/integration/run.sh [track…]
+IMG_OLD=<older image> IMG_NEW=<next point release> tests/integration/run.sh [track…]
 MOODLE_MEMORY=512m … tests/integration/run.sh       # under a memory limit, with a usage report
 ```
 
@@ -281,13 +284,27 @@ are:
 - `collation`: a site whose tables use another collation than `DB_COLLATION`
   (an upgrade refused before it starts, a plain restart only warned), the upgrade with
   the right value, and an already mixed site (a warning)
-- `bbb`: the bundled recording-sync plugin against a stand-in BigBlueButton server in
-  both reply dialects and while it is down, and the request load before and after
+- `bbb`: the recording-sync plugin against a stand-in BigBlueButton server in both
+  reply dialects and while it is down, and the request load before and after. The
+  problem is shown with plugin 1.0 (a fixture, whatever the images bundle); the current
+  `plugins/` copy then goes in as the site's own copy, versioned above both images'
+  bundled ones, and the upgrade must keep it
 - `office`: conversion and annotation inside web requests, and the real client IP
+
+The tests read both Moodle versions from the images, so any two consecutive point
+releases can be compared.
 
 `releases.json` records each release's tarball checksum and the commit whose
 `plugins/` that release bundles. Rebuilding a tag later therefore reproduces exactly
-the same code.
+the same code. A new point release pins the commit it was built from, so it bundles
+`plugins/` as it is then (the BigBlueButton recordings fix 1.1 from 5.3.2 on). Two
+checks keep it that way: the build of a new release fails unless its image bundles
+every plugin at the version in `plugins/` (`check-bundled-plugins.sh`), and CI fails if
+any release bundles an older plugin than an earlier release did
+(`check-plugin-history.py`). A plugin fixed after a release reaches that release's
+sites with the next point release, or earlier as the site's own copy in
+`code/public/<type>/<name>` followed by an upgrade; the lifecycle keeps a site's copy
+across upgrades while it is newer than the image's.
 
 ## Licence
 

@@ -3,7 +3,7 @@
   "code": "moodle",
   "type": "application",
   "versionLockMode": "strict",
-  "version": "5.3.1",
+  "version": "5.3.2",
   "description": "Moodle LMS (long-term-support line) with document conversion (LibreOffice, Ghostscript) for PDF annotation, an external MariaDB/MySQL/PostgreSQL database, plugins and files on the deployment's volume, and upgrades that run only when you change the version.",
   "url": "https://moodle.org",
   "documentation": "https://github.com/sbuchweitz/insula-moodle#readme",
@@ -15,7 +15,7 @@
     {
       "name": "moodle",
       "type": "deployment",
-      "image": "ghcr.io/sbuchweitz/insula-moodle:5.3.1",
+      "image": "ghcr.io/sbuchweitz/insula-moodle:5.3.2",
       "ports": [
         {
           "port": 8080,
@@ -308,7 +308,7 @@
     },
     {
       "version": "5.3.1",
-      "isDefault": true,
+      "isDefault": false,
       "components": [
         {
           "name": "moodle",
@@ -317,6 +317,20 @@
       ],
       "upgradeFrom": [
         "5.3.0"
+      ]
+    },
+    {
+      "version": "5.3.2",
+      "isDefault": true,
+      "components": [
+        {
+          "name": "moodle",
+          "image": "ghcr.io/sbuchweitz/insula-moodle:5.3.2"
+        }
+      ],
+      "upgradeFrom": [
+        "5.3.0",
+        "5.3.1"
       ]
     }
   ]

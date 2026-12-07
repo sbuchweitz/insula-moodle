@@ -8,6 +8,10 @@
     "5.3.1": {
       "sha256": "820ee2bcd89acc6b91df255b2010bbbab108f29952ab78895a79c4feabf541e7",
       "plugins_ref": "98d4d36fec796767360fdbffd28b78787dc3cf83"
+    },
+    "5.3.2": {
+      "sha256": "69ba3599264548129277efa3cc1a728c866d05e6ed67d810b4c04f2986b6d9ce",
+      "plugins_ref": "44ef23ae19b60dead5c1e8628ed1c9972f42ca23"
     }
   }
 }
